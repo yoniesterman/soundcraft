@@ -74,7 +74,7 @@ object AppCatalogCache {
             val pkg = ri.activityInfo?.packageName ?: continue
             if (pkg == context.packageName) continue
             if (!unique.containsKey(pkg)) {
-                val label = ri.loadLabel(pm)?.toString()?.ifBlank { pkg } ?: pkg
+                val label = ri.loadLabel(pm).toString().ifBlank { pkg }
                 labelCache[pkg] = label
                 unique[pkg] = InstalledAppMeta(pkg, label)
             }

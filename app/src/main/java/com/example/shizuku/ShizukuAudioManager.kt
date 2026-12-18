@@ -484,7 +484,7 @@ class ShizukuAudioManager private constructor(private val context: Context) {
                 AudioDeviceInfo.TYPE_BLE_SPEAKER -> info.productName?.toString()?.ifBlank { "Bluetooth Audio" } ?: "Bluetooth Audio"
                 else -> info.productName?.toString()?.ifBlank { "Audio Output" } ?: "Audio Output"
             }
-            val addr = info.address ?: ""
+            val addr = info.address
             val key = "${info.type}|$addr|$name"
             if (seen.add(key)) {
                 list.add(OutputAudioDevice(info.id, info.type, name, addr, cat))

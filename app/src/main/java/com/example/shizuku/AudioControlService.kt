@@ -237,7 +237,7 @@ class AudioControlService(private val context: Context) : IAudioControlService.S
         for (info in rawDevices) {
             val category = mapDeviceCategory(info.type) ?: continue
             val name = buildFriendlyDeviceName(info)
-            val address = info.address ?: ""
+            val address = info.address
             val dedupKey = "${info.type}|$address|$name"
             if (seenKeys.add(dedupKey)) {
                 results.add(
