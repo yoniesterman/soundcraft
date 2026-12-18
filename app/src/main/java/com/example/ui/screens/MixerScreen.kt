@@ -321,9 +321,12 @@ private fun ShizukuStatusCard(
                 granted = isConnected,
                 actionLabel = when (status) {
                     ShizukuStatus.PERMISSION_REQUIRED -> "Grant"
-                    ShizukuStatus.CONNECTED, ShizukuStatus.CONNECTING -> "Active"
-                    else -> "Open Shizuku"
+                    ShizukuStatus.CONNECTING -> "Binding…"
+                    ShizukuStatus.CONNECTED -> "Active"
+                    ShizukuStatus.STOPPED -> "Open Shizuku"
+                    ShizukuStatus.NOT_INSTALLED -> "Open Shizuku"
                 },
+                actionEnabled = !isConnected && status != ShizukuStatus.CONNECTING,
                 onAction = {
                     if (status == ShizukuStatus.PERMISSION_REQUIRED) onRequestShizuku() else onOpenShizuku()
                 },
@@ -334,6 +337,7 @@ private fun ShizukuStatusCard(
                 label = "2. Display Over Other Apps",
                 granted = overlayGranted,
                 actionLabel = if (overlayGranted) "Granted" else "Allow",
+                actionEnabled = !overlayGranted,
                 onAction = onOpenOverlaySettings,
                 testTag = "onboarding_overlay_button"
             )
@@ -342,6 +346,7 @@ private fun ShizukuStatusCard(
                 label = "3. Accessibility Volume Key Service",
                 granted = accessibilityEnabled,
                 actionLabel = if (accessibilityEnabled) "Enabled" else "Enable",
+                actionEnabled = !accessibilityEnabled,
                 onAction = onOpenAccessibilitySettings,
                 testTag = "onboarding_accessibility_button"
             )
@@ -389,6 +394,7 @@ private fun OnboardingStepRow(
     label: String,
     granted: Boolean,
     actionLabel: String,
+    actionEnabled: Boolean,
     onAction: () -> Unit,
     testTag: String
 ) {
@@ -415,7 +421,7 @@ private fun OnboardingStepRow(
             )
             TextButton(
                 onClick = onAction,
-                enabled = !granted,
+                enabled = actionEnabled,
                 modifier = Modifier.testTag(testTag)
             ) {
                 Text(actionLabel)
