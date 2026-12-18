@@ -1,0 +1,6 @@
+{
+  "name": "SoundCraft",
+  "description": "Per-app volume mixer, audio output routing, Multi Sound focus control, and time/location volume automation powered by Shizuku.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

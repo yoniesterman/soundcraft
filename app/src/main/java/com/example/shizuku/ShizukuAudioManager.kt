@@ -1,0 +1,534 @@
+package com.example.shizuku
+
+import android.content.ComponentName
+import android.content.Context
+import android.content.Intent
+import android.content.ServiceConnection
+import android.content.pm.PackageManager
+import android.media.AudioDeviceInfo
+import android.media.AudioManager
+import android.os.IBinder
+import android.util.Log
+import com.example.BuildConfig
+import com.example.audio.ActiveAudioApp
+import com.example.audio.IAudioControlService
+import com.example.audio.IAudioPlaybackEventListener
+import com.example.audio.OutputAudioDevice
+import com.example.data.OutputCategory
+import com.example.data.SavedOutputRoute
+import com.example.data.SoundPreferencesRepository
+import com.example.data.VolumeAutomationRule
+import com.example.diagnostics.CrashReporter
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.launch
+import rikka.shizuku.Shizuku
+
+enum class ShizukuStatus {
+    NOT_INSTALLED,
+    STOPPED,
+    PERMISSION_REQUIRED,
+    CONNECTING,
+    CONNECTED
+}
+
+class ShizukuAudioManager private constructor(private val context: Context) {
+
+    private val appContext = context.applicationContext
+    private val repository = SoundPreferencesRepository.getInstance(appContext)
+    private val localAudioManager = appContext.getSystemService(Context.AUDIO_SERVICE) as AudioManager
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
+    private var remoteService: IAudioControlService? = null
+    private var listenersRegistered = false
+    private var isBound = false
+
+    private val _status = MutableStateFlow(ShizukuStatus.STOPPED)
+    val status: StateFlow<ShizukuStatus> = _status.asStateFlow()
+
+    private val _activeApps = MutableStateFlow<List<ActiveAudioApp>>(emptyList())
+    val activeApps: StateFlow<List<ActiveAudioApp>> = _activeApps.asStateFlow()
+
+    private val _outputDevices = MutableStateFlow<List<OutputAudioDevice>>(emptyList())
+    val outputDevices: StateFlow<List<OutputAudioDevice>> = _outputDevices.asStateFlow()
+
+    private val _currentOutputCategory = MutableStateFlow(OutputCategory.SPEAKER)
+    val currentOutputCategory: StateFlow<OutputCategory> = _currentOutputCategory.asStateFlow()
+
+    private val _masterVolume = MutableStateFlow(localAudioManager.getStreamVolume(AudioManager.STREAM_MUSIC))
+    val masterVolume: StateFlow<Int> = _masterVolume.asStateFlow()
+
+    private val _masterMaxVolume = MutableStateFlow(localAudioManager.getStreamMaxVolume(AudioManager.STREAM_MUSIC).coerceAtLeast(1))
+    val masterMaxVolume: StateFlow<Int> = _masterMaxVolume.asStateFlow()
+
+    private val _lastSpotlightPackage = MutableStateFlow<String?>(null)
+    val lastSpotlightPackage: StateFlow<String?> = _lastSpotlightPackage.asStateFlow()
+
+    private val _foregroundPackage = MutableStateFlow<String?>(null)
+    val foregroundPackage: StateFlow<String?> = _foregroundPackage.asStateFlow()
+
+    fun setForegroundPackage(packageName: String) {
+        if (packageName.isNotBlank()) {
+            _foregroundPackage.value = packageName
+        }
+    }
+
+    private val userServiceArgs by lazy {
+        Shizuku.UserServiceArgs(ComponentName(appContext, AudioControlService::class.java))
+            .daemon(false)
+            .processNameSuffix("audio_control")
+            .debuggable(BuildConfig.DEBUG)
+            .version(BuildConfig.VERSION_CODE)
+    }
+
+    private val playbackListener = object : IAudioPlaybackEventListener.Stub() {
+        override fun onPlaybackAppsChanged(activeApps: MutableList<ActiveAudioApp>?) {
+            val list = activeApps ?: emptyList()
+            _activeApps.value = list
+            list.firstOrNull { it.playerState == 2 }?.let { playing ->
+                _lastSpotlightPackage.value = playing.packageName
+            } ?: list.firstOrNull()?.let { first ->
+                _lastSpotlightPackage.value = first.packageName
+            }
+            scope.launch {
+                refreshLocalAndDevices()
+            }
+        }
+
+        override fun onNewPlaybackStarted(packageName: String?, uid: Int, outputCategory: Int) {
+            if (packageName.isNullOrBlank()) return
+            _lastSpotlightPackage.value = packageName
+            val category = OutputCategory.fromCode(outputCategory)
+            _currentOutputCategory.value = category
+            scope.launch {
+                val settings = repository.getSettingsOnce()
+                val saved = repository.getSavedAppOnce(packageName) ?: return@launch
+                val targetVol = saved.volumeFor(category, settings.perOutputCategoryEnabled)
+                try {
+                    remoteService?.setAppVolume(packageName, targetVol)
+                } catch (_: Throwable) {
+                }
+                saved.outputRoute?.let { route ->
+                    try {
+                        remoteService?.setAppOutputDevice(
+                            packageName,
+                            route.deviceId,
+                            route.deviceType,
+                            route.deviceAddress,
+                            route.deviceName
+                        )
+                    } catch (_: Throwable) {
+                    }
+                }
+                refreshFromRemote()
+            }
+        }
+    }
+
+    private val serviceConnection = object : ServiceConnection {
+        override fun onServiceConnected(name: ComponentName?, service: IBinder?) {
+            val stub = IAudioControlService.Stub.asInterface(service)
+            remoteService = stub
+            isBound = true
+            _status.value = ShizukuStatus.CONNECTED
+            try {
+                stub?.registerListener(playbackListener)
+            } catch (t: Throwable) {
+                Log.w(TAG, "Failed to register listener on UserService", t)
+            }
+            scope.launch {
+                syncSavedConfigsToService()
+                refreshFromRemote()
+            }
+        }
+
+        override fun onServiceDisconnected(name: ComponentName?) {
+            remoteService = null
+            isBound = false
+            evaluateShizukuState()
+        }
+    }
+
+    private val binderReceivedListener = Shizuku.OnBinderReceivedListener {
+        evaluateShizukuState()
+    }
+
+    private val binderDeadListener = Shizuku.OnBinderDeadListener {
+        remoteService = null
+        isBound = false
+        evaluateShizukuState()
+    }
+
+    private val permissionResultListener = Shizuku.OnRequestPermissionResultListener { requestCode, grantResult ->
+        if (requestCode == SHIZUKU_PERMISSION_REQUEST_CODE && grantResult == PackageManager.PERMISSION_GRANTED) {
+            bindAudioService()
+        } else {
+            evaluateShizukuState()
+        }
+    }
+
+    fun initialize() {
+        if (!listenersRegistered) {
+            listenersRegistered = true
+            try {
+                Shizuku.addBinderReceivedListenerSticky(binderReceivedListener)
+                Shizuku.addBinderDeadListener(binderDeadListener)
+                Shizuku.addRequestPermissionResultListener(permissionResultListener)
+            } catch (t: Throwable) {
+                Log.w(TAG, "Unable to attach Shizuku listeners", t)
+            }
+        }
+        evaluateShizukuState()
+        scope.launch { refreshLocalAndDevices() }
+    }
+
+    fun evaluateShizukuState() {
+        val shizukuInstalled = isShizukuManagerInstalled()
+        val binderAlive = try {
+            Shizuku.pingBinder()
+        } catch (_: Throwable) {
+            false
+        }
+
+        if (!binderAlive) {
+            val next = if (shizukuInstalled) ShizukuStatus.STOPPED else ShizukuStatus.NOT_INSTALLED
+            _status.value = next
+            CrashReporter.setCustomKey(appContext, "shizuku_status", next.name)
+            return
+        }
+
+        val hasPermission = try {
+            Shizuku.checkSelfPermission() == PackageManager.PERMISSION_GRANTED
+        } catch (_: Throwable) {
+            false
+        }
+
+        if (!hasPermission) {
+            _status.value = ShizukuStatus.PERMISSION_REQUIRED
+            CrashReporter.setCustomKey(appContext, "shizuku_status", ShizukuStatus.PERMISSION_REQUIRED.name)
+            return
+        }
+
+        if (remoteService != null && isBound) {
+            _status.value = ShizukuStatus.CONNECTED
+            CrashReporter.setCustomKey(appContext, "shizuku_status", ShizukuStatus.CONNECTED.name)
+        } else {
+            bindAudioService()
+        }
+    }
+
+    fun requestPermission() {
+        try {
+            if (!Shizuku.pingBinder()) {
+                evaluateShizukuState()
+                return
+            }
+            if (Shizuku.checkSelfPermission() == PackageManager.PERMISSION_GRANTED) {
+                bindAudioService()
+            } else {
+                Shizuku.requestPermission(SHIZUKU_PERMISSION_REQUEST_CODE)
+            }
+        } catch (t: Throwable) {
+            Log.w(TAG, "Failed requesting Shizuku permission", t)
+            evaluateShizukuState()
+        }
+    }
+
+    fun openShizukuApp() {
+        val launchIntent = appContext.packageManager.getLaunchIntentForPackage(SHIZUKU_PACKAGE)
+        if (launchIntent != null) {
+            launchIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            appContext.startActivity(launchIntent)
+        }
+    }
+
+    private fun bindAudioService() {
+        try {
+            _status.value = ShizukuStatus.CONNECTING
+            Shizuku.bindUserService(userServiceArgs, serviceConnection)
+        } catch (t: Throwable) {
+            Log.w(TAG, "Failed binding Shizuku UserService", t)
+            _status.value = ShizukuStatus.STOPPED
+        }
+    }
+
+    fun refreshState() {
+        evaluateShizukuState()
+        scope.launch {
+            refreshLocalAndDevices()
+            refreshFromRemote()
+        }
+    }
+
+    private suspend fun syncSavedConfigsToService() {
+        val svc = remoteService ?: return
+        val settings = repository.getSettingsOnce()
+        val category = try {
+            OutputCategory.fromCode(svc.currentOutputCategory)
+        } catch (_: Throwable) {
+            detectLocalOutputCategory()
+        }
+        _currentOutputCategory.value = category
+        val savedApps = repository.savedAppsFlow.let {
+            val map = mutableMapOf<String, com.example.data.SavedAppConfig>()
+            val active = try {
+                svc.activeAudioApps
+            } catch (_: Throwable) {
+                emptyList()
+            }
+            for (app in active) {
+                repository.getSavedAppOnce(app.packageName)?.let { map[app.packageName] = it }
+            }
+            map
+        }
+        for ((pkg, cfg) in savedApps) {
+            val targetVol = cfg.volumeFor(category, settings.perOutputCategoryEnabled)
+            try {
+                svc.setAppVolume(pkg, targetVol)
+            } catch (_: Throwable) {
+            }
+            cfg.outputRoute?.let { route ->
+                try {
+                    svc.setAppOutputDevice(pkg, route.deviceId, route.deviceType, route.deviceAddress, route.deviceName)
+                } catch (_: Throwable) {
+                }
+            }
+        }
+    }
+
+    private fun refreshFromRemote() {
+        val svc = remoteService ?: return
+        try {
+            val active = svc.activeAudioApps ?: emptyList()
+            _activeApps.value = active
+            active.firstOrNull { it.playerState == 2 }?.let {
+                _lastSpotlightPackage.value = it.packageName
+            }
+            _outputDevices.value = svc.availableOutputDevices ?: queryLocalOutputDevices()
+            _currentOutputCategory.value = OutputCategory.fromCode(svc.currentOutputCategory)
+            _masterMaxVolume.value = svc.masterMediaMaxVolume.coerceAtLeast(1)
+            _masterVolume.value = svc.masterMediaVolume
+        } catch (t: Throwable) {
+            CrashReporter.recordNonFatal(appContext, t, TAG)
+        }
+    }
+
+    private fun refreshLocalAndDevices() {
+        _masterMaxVolume.value = localAudioManager.getStreamMaxVolume(AudioManager.STREAM_MUSIC).coerceAtLeast(1)
+        _masterVolume.value = localAudioManager.getStreamVolume(AudioManager.STREAM_MUSIC)
+        if (remoteService == null) {
+            _outputDevices.value = queryLocalOutputDevices()
+            _currentOutputCategory.value = detectLocalOutputCategory()
+        }
+    }
+
+    fun setAppVolume(packageName: String, volume: Float) {
+        val clamped = volume.coerceIn(0f, 1f)
+        scope.launch {
+            val settings = repository.getSettingsOnce()
+            val category = _currentOutputCategory.value
+            repository.setAppVolume(packageName, clamped, category, settings.perOutputCategoryEnabled)
+            try {
+                remoteService?.setAppVolume(packageName, clamped)
+            } catch (_: Throwable) {
+            }
+            refreshFromRemote()
+        }
+    }
+
+    fun resetAppVolume(packageName: String) {
+        scope.launch {
+            repository.resetAppVolume(packageName)
+            try {
+                remoteService?.resetAppVolume(packageName)
+            } catch (_: Throwable) {
+            }
+            refreshFromRemote()
+        }
+    }
+
+    fun setMultiSoundEnabled(packageName: String, enabled: Boolean) {
+        scope.launch {
+            repository.setMultiSoundEnabled(packageName, enabled)
+            try {
+                remoteService?.setMultiSoundEnabled(packageName, enabled)
+            } catch (_: Throwable) {
+            }
+            refreshFromRemote()
+        }
+    }
+
+    fun setAppOutputRoute(packageName: String, device: OutputAudioDevice?) {
+        scope.launch {
+            if (device == null) {
+                repository.setAppOutputRoute(packageName, null)
+                try {
+                    remoteService?.clearAppOutputDevice(packageName)
+                } catch (_: Throwable) {
+                }
+            } else {
+                val savedRoute = SavedOutputRoute(
+                    deviceId = device.id,
+                    deviceType = device.type,
+                    deviceAddress = device.address,
+                    deviceName = device.productName
+                )
+                repository.setAppOutputRoute(packageName, savedRoute)
+                try {
+                    remoteService?.setAppOutputDevice(
+                        packageName,
+                        device.id,
+                        device.type,
+                        device.address,
+                        device.productName
+                    )
+                } catch (_: Throwable) {
+                }
+            }
+            refreshFromRemote()
+        }
+    }
+
+    fun setMasterVolume(index: Int) {
+        val max = _masterMaxVolume.value
+        val clamped = index.coerceIn(0, max)
+        _masterVolume.value = clamped
+        scope.launch {
+            try {
+                val svc = remoteService
+                if (svc != null) {
+                    svc.setMasterMediaVolume(clamped)
+                } else {
+                    localAudioManager.setStreamVolume(AudioManager.STREAM_MUSIC, clamped, 0)
+                }
+            } catch (_: Throwable) {
+                localAudioManager.setStreamVolume(AudioManager.STREAM_MUSIC, clamped, 0)
+            }
+        }
+    }
+
+    fun adjustMasterVolumeBy(delta: Int) {
+        val current = localAudioManager.getStreamVolume(AudioManager.STREAM_MUSIC)
+        setMasterVolume(current + delta)
+    }
+
+    suspend fun applyAutomationRule(rule: VolumeAutomationRule) {
+        val settings = repository.getSettingsOnce()
+        val category = _currentOutputCategory.value
+
+        rule.masterVolumePercent?.let { pct ->
+            val max = localAudioManager.getStreamMaxVolume(AudioManager.STREAM_MUSIC).coerceAtLeast(1)
+            val targetIdx = ((pct.coerceIn(0, 100) / 100f) * max).toInt()
+            try {
+                remoteService?.setMasterMediaVolume(targetIdx)
+                    ?: localAudioManager.setStreamVolume(AudioManager.STREAM_MUSIC, targetIdx, 0)
+            } catch (_: Throwable) {
+                localAudioManager.setStreamVolume(AudioManager.STREAM_MUSIC, targetIdx, 0)
+            }
+            _masterVolume.value = targetIdx
+        }
+
+        for ((pkg, vol) in rule.appVolumes) {
+            repository.setAppVolume(pkg, vol, category, settings.perOutputCategoryEnabled)
+            try {
+                remoteService?.setAppVolume(pkg, vol)
+            } catch (_: Throwable) {
+            }
+        }
+
+        repository.markRuleTriggered(rule.id, System.currentTimeMillis())
+        refreshFromRemote()
+    }
+
+    fun isConnected(): Boolean = _status.value == ShizukuStatus.CONNECTED && remoteService != null
+
+    private fun isShizukuManagerInstalled(): Boolean {
+        return try {
+            appContext.packageManager.getPackageInfo(SHIZUKU_PACKAGE, 0)
+            true
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
+    private fun queryLocalOutputDevices(): List<OutputAudioDevice> {
+        val raw = localAudioManager.getDevices(AudioManager.GET_DEVICES_OUTPUTS)
+        val seen = HashSet<String>()
+        val list = ArrayList<OutputAudioDevice>()
+        for (info in raw) {
+            val cat = when (info.type) {
+                AudioDeviceInfo.TYPE_BUILTIN_SPEAKER -> OutputAudioDevice.CATEGORY_SPEAKER
+                AudioDeviceInfo.TYPE_BLUETOOTH_A2DP,
+                AudioDeviceInfo.TYPE_BLE_HEADSET,
+                AudioDeviceInfo.TYPE_BLE_SPEAKER,
+                AudioDeviceInfo.TYPE_HEARING_AID -> OutputAudioDevice.CATEGORY_BLUETOOTH
+                AudioDeviceInfo.TYPE_WIRED_HEADSET,
+                AudioDeviceInfo.TYPE_WIRED_HEADPHONES,
+                AudioDeviceInfo.TYPE_USB_DEVICE,
+                AudioDeviceInfo.TYPE_USB_HEADSET,
+                AudioDeviceInfo.TYPE_HDMI -> OutputAudioDevice.CATEGORY_WIRED_USB
+                else -> null
+            } ?: continue
+            val name = when (info.type) {
+                AudioDeviceInfo.TYPE_BUILTIN_SPEAKER -> "Phone Speaker"
+                AudioDeviceInfo.TYPE_WIRED_HEADSET,
+                AudioDeviceInfo.TYPE_WIRED_HEADPHONES -> info.productName?.toString()?.ifBlank { "Wired Headphones" } ?: "Wired Headphones"
+                AudioDeviceInfo.TYPE_USB_DEVICE,
+                AudioDeviceInfo.TYPE_USB_HEADSET -> info.productName?.toString()?.ifBlank { "USB Audio Device" } ?: "USB Audio Device"
+                AudioDeviceInfo.TYPE_BLUETOOTH_A2DP,
+                AudioDeviceInfo.TYPE_BLE_HEADSET,
+                AudioDeviceInfo.TYPE_BLE_SPEAKER -> info.productName?.toString()?.ifBlank { "Bluetooth Audio" } ?: "Bluetooth Audio"
+                else -> info.productName?.toString()?.ifBlank { "Audio Output" } ?: "Audio Output"
+            }
+            val addr = info.address ?: ""
+            val key = "${info.type}|$addr|$name"
+            if (seen.add(key)) {
+                list.add(OutputAudioDevice(info.id, info.type, name, addr, cat))
+            }
+        }
+        return list.sortedWith(compareBy<OutputAudioDevice> { it.category }.thenBy { it.productName })
+    }
+
+    private fun detectLocalOutputCategory(): OutputCategory {
+        val raw = localAudioManager.getDevices(AudioManager.GET_DEVICES_OUTPUTS)
+        if (raw.any {
+                it.type == AudioDeviceInfo.TYPE_BLUETOOTH_A2DP ||
+                    it.type == AudioDeviceInfo.TYPE_BLE_HEADSET ||
+                    it.type == AudioDeviceInfo.TYPE_BLE_SPEAKER ||
+                    it.type == AudioDeviceInfo.TYPE_HEARING_AID
+            }
+        ) {
+            return OutputCategory.BLUETOOTH
+        }
+        if (raw.any {
+                it.type == AudioDeviceInfo.TYPE_WIRED_HEADSET ||
+                    it.type == AudioDeviceInfo.TYPE_WIRED_HEADPHONES ||
+                    it.type == AudioDeviceInfo.TYPE_USB_DEVICE ||
+                    it.type == AudioDeviceInfo.TYPE_USB_HEADSET ||
+                    it.type == AudioDeviceInfo.TYPE_HDMI
+            }
+        ) {
+            return OutputCategory.WIRED_USB
+        }
+        return OutputCategory.SPEAKER
+    }
+
+    companion object {
+        private const val TAG = "ShizukuAudioManager"
+        private const val SHIZUKU_PACKAGE = "moe.shizuku.privileged.api"
+        private const val SHIZUKU_PERMISSION_REQUEST_CODE = 1001
+
+        @Volatile
+        private var instance: ShizukuAudioManager? = null
+
+        fun getInstance(context: Context): ShizukuAudioManager {
+            return instance ?: synchronized(this) {
+                instance ?: ShizukuAudioManager(context.applicationContext).also { instance = it }
+            }
+        }
+    }
+}

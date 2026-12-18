@@ -1,0 +1,9 @@
+<resources>
+    <string name="app_name">SoundCraft</string>
+    <string name="qs_tile_label">Sound Mixer</string>
+    <string name="notif_channel_reboot_name">Shizuku Status Reminders</string>
+    <string name="notif_channel_reboot_desc">Reminds you to restart Shizuku after a device reboot</string>
+    <string name="notif_channel_schedule_name">Volume Automation</string>
+    <string name="notif_channel_schedule_desc">Notifications when scheduled volume rules are applied</string>
+    <string name="accessibility_service_description">Detects the active foreground app and hardware volume rocker presses to show the SoundCraft per-app volume panel without reading screen content.</string>
+</resources>
