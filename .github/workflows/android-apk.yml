@@ -1,4 +1,4 @@
-name: Build SoundCraft Debug APK
+name: Build and Release SoundCraft APK
 
 on:
   push:
@@ -10,6 +10,8 @@ on:
 jobs:
   build:
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
 
     steps:
       - name: Checkout repository
@@ -39,8 +41,25 @@ jobs:
       - name: Build Debug APK
         run: ./gradlew :app:assembleDebug
 
-      - name: Upload sideloadable Debug APK
+      - name: Extract app version and stage APK
+        id: meta
+        run: |
+          VERSION_NAME=$(grep -m1 'versionName' app/build.gradle.kts | sed -E 's/.*"([^"]+)".*/\1/')
+          echo "version=$VERSION_NAME" >> "$GITHUB_OUTPUT"
+          echo "tag=v${VERSION_NAME}-b${{ github.run_number }}" >> "$GITHUB_OUTPUT"
+          cp app/build/outputs/apk/debug/app-debug.apk "SoundCraft-v${VERSION_NAME}.apk"
+
+      - name: Upload build artifact
         uses: actions/upload-artifact@v4
         with:
           name: SoundCraft-debug-apk
-          path: app/build/outputs/apk/debug/app-debug.apk
+          path: SoundCraft-*.apk
+
+      - name: Publish GitHub Release for Obtainium
+        if: github.event_name != 'pull_request'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.meta.outputs.tag }}
+          name: SoundCraft ${{ steps.meta.outputs.version }} (Build ${{ github.run_number }})
+          body: Automated sideload build of SoundCraft. Install directly or track via Obtainium.
+          files: SoundCraft-*.apk
