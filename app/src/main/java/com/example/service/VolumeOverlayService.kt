@@ -13,49 +13,12 @@ import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.WindowManager
 import android.view.accessibility.AccessibilityEvent
-import androidx.compose.animation.AnimatedVisibility
-import androidx.compose.animation.fadeIn
-import androidx.compose.animation.slideInHorizontally
-import androidx.compose.foundation.BorderStroke
-import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.heightIn
-import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.layout.widthIn
-import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.rounded.VolumeOff
-import androidx.compose.material.icons.automirrored.rounded.VolumeUp
-import androidx.compose.material.icons.rounded.BookmarkAdded
-import androidx.compose.material.icons.rounded.Close
-import androidx.compose.material3.HorizontalDivider
-import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
-import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.Surface
-import androidx.compose.material3.Text
-import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.setValue
-import androidx.compose.ui.Alignment
-import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.ComposeView
 import androidx.compose.ui.platform.ViewCompositionStrategy
-import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.style.TextOverflow
-import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleOwner
 import androidx.lifecycle.LifecycleRegistry
@@ -64,18 +27,15 @@ import androidx.savedstate.SavedStateRegistry
 import androidx.savedstate.SavedStateRegistryController
 import androidx.savedstate.SavedStateRegistryOwner
 import androidx.savedstate.setViewTreeSavedStateRegistryOwner
-import com.example.audio.ActiveAudioApp
 import com.example.data.AppSettings
-import com.example.data.OutputCategory
 import com.example.data.PanelSide
 import com.example.data.SavedAppConfig
 import com.example.data.SoundPreferencesRepository
 import com.example.diagnostics.CrashReporter
 import com.example.shizuku.ShizukuAudioManager
-import com.example.shizuku.ShizukuStatus
 import com.example.ui.components.AppCatalogCache
-import com.example.ui.components.AppIconBadge
-import com.example.ui.components.StudioSlider
+import com.example.ui.components.FloatingVolumeOverlayCard
+import com.example.ui.components.OverlayAppRowModel
 import com.example.ui.theme.SoundCraftTheme
 import com.example.ui.theme.resolveDarkTheme
 import kotlinx.coroutines.CoroutineScope
@@ -85,7 +45,6 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.launch
-import kotlin.math.roundToInt
 
 class VolumeOverlayService : AccessibilityService(), LifecycleOwner, SavedStateRegistryOwner {
 
@@ -100,12 +59,17 @@ class VolumeOverlayService : AccessibilityService(), LifecycleOwner, SavedStateR
 
     private val latestSettings = MutableStateFlow(AppSettings())
     private val latestSavedApps = MutableStateFlow<Map<String, SavedAppConfig>>(emptyMap())
+    private val overlayVisible = MutableStateFlow(false)
 
     private var overlayView: ComposeView? = null
     private var currentSide: PanelSide = PanelSide.RIGHT
 
     private val dismissRunnable = Runnable {
-        hideOverlay()
+        hideOverlay(animated = true)
+    }
+
+    private val detachRunnable = Runnable {
+        detachOverlayImmediate()
     }
 
     override val lifecycle: Lifecycle
@@ -189,7 +153,7 @@ class VolumeOverlayService : AccessibilityService(), LifecycleOwner, SavedStateR
     }
 
     override fun onDestroy() {
-        hideOverlay()
+        hideOverlay(animated = false)
         instance = null
         isServiceConnectedState.value = false
         lifecycleRegistry.handleLifecycleEvent(Lifecycle.Event.ON_PAUSE)
@@ -214,15 +178,18 @@ class VolumeOverlayService : AccessibilityService(), LifecycleOwner, SavedStateR
         val side = latestSettings.value.panelSide
 
         if (overlayView != null && currentSide == side) {
+            mainHandler.removeCallbacks(detachRunnable)
+            overlayVisible.value = true
             resetDismissTimer()
             return
         }
 
         if (overlayView != null) {
-            hideOverlay()
+            hideOverlay(animated = false)
         }
 
         currentSide = side
+        overlayVisible.value = false
         val params = WindowManager.LayoutParams(
             WindowManager.LayoutParams.WRAP_CONTENT,
             WindowManager.LayoutParams.WRAP_CONTENT,
@@ -242,7 +209,7 @@ class VolumeOverlayService : AccessibilityService(), LifecycleOwner, SavedStateR
             setViewCompositionStrategy(ViewCompositionStrategy.DisposeOnDetachedFromWindow)
             setOnTouchListener { _, motionEvent ->
                 if (motionEvent.action == MotionEvent.ACTION_OUTSIDE) {
-                    hideOverlay()
+                    hideOverlay(animated = true)
                     true
                 } else {
                     resetDismissTimer()
@@ -253,24 +220,88 @@ class VolumeOverlayService : AccessibilityService(), LifecycleOwner, SavedStateR
                 val settings by latestSettings.collectAsState()
                 val savedMap by latestSavedApps.collectAsState()
                 val activeApps by shizukuAudioManager.activeApps.collectAsState()
+                val outputDevices by shizukuAudioManager.outputDevices.collectAsState()
                 val foregroundPkg by shizukuAudioManager.foregroundPackage.collectAsState()
                 val masterVol by shizukuAudioManager.masterVolume.collectAsState()
                 val masterMax by shizukuAudioManager.masterMaxVolume.collectAsState()
                 val category by shizukuAudioManager.currentOutputCategory.collectAsState()
                 val shizukuStatus by shizukuAudioManager.status.collectAsState()
+                val isVisible by overlayVisible.collectAsState()
+
+                LaunchedEffect(Unit) {
+                    overlayVisible.value = true
+                }
+
+                val perCategory = settings.perOutputCategoryEnabled
+                val mergedModels = remember(activeApps, savedMap, category, perCategory, foregroundPkg) {
+                    val map = LinkedHashMap<String, OverlayAppRowModel>()
+                    for (active in activeApps) {
+                        val saved = savedMap[active.packageName]
+                        val vol = saved?.volumeFor(category, perCategory) ?: active.volumeMultiplier
+                        map[active.packageName] = OverlayAppRowModel(
+                            packageName = active.packageName,
+                            appName = AppCatalogCache.getAppLabel(this@VolumeOverlayService, active.packageName),
+                            volume = vol,
+                            isPlaying = active.playerState == 2,
+                            isPinned = saved != null,
+                            routedDeviceId = if (active.routedDeviceId != -1) active.routedDeviceId else saved?.outputRoute?.deviceId ?: -1,
+                            routedDeviceName = active.routedDeviceName.ifBlank { saved?.outputRoute?.deviceName.orEmpty() }
+                        )
+                    }
+                    for ((pkg, saved) in savedMap) {
+                        if (!map.containsKey(pkg)) {
+                            map[pkg] = OverlayAppRowModel(
+                                packageName = pkg,
+                                appName = AppCatalogCache.getAppLabel(this@VolumeOverlayService, pkg),
+                                volume = saved.volumeFor(category, perCategory),
+                                isPlaying = false,
+                                isPinned = true,
+                                routedDeviceId = saved.outputRoute?.deviceId ?: -1,
+                                routedDeviceName = saved.outputRoute?.deviceName.orEmpty()
+                            )
+                        }
+                    }
+                    val fg = foregroundPkg
+                    if (!fg.isNullOrBlank() && !map.containsKey(fg)) {
+                        map[fg] = OverlayAppRowModel(
+                            packageName = fg,
+                            appName = AppCatalogCache.getAppLabel(this@VolumeOverlayService, fg),
+                            volume = 1.0f,
+                            isPlaying = false,
+                            isPinned = false,
+                            routedDeviceId = -1,
+                            routedDeviceName = ""
+                        )
+                    }
+                    map.values.toList()
+                }
+
+                val topPackage = foregroundPkg
+                    ?: activeApps.firstOrNull { it.playerState == 2 }?.packageName
+                    ?: activeApps.firstOrNull()?.packageName
+                    ?: mergedModels.firstOrNull()?.packageName
+
+                val spotlightModel = topPackage?.let { pkg -> mergedModels.firstOrNull { it.packageName == pkg } }
+                val backgroundModels = remember(mergedModels, topPackage) {
+                    mergedModels
+                        .filter { it.packageName != topPackage }
+                        .sortedWith(compareByDescending<OverlayAppRowModel> { it.isPlaying }.thenBy { it.appName.lowercase() })
+                        .take(6)
+                }
 
                 val darkTheme = resolveDarkTheme(settings.themeMode)
                 SoundCraftTheme(darkTheme = darkTheme, dynamicColor = settings.dynamicColorEnabled) {
-                    OverlaySideMixerCard(
+                    FloatingVolumeOverlayCard(
+                        visible = isVisible,
                         side = settings.panelSide,
-                        foregroundPackage = foregroundPkg,
-                        activeApps = activeApps,
-                        savedApps = savedMap,
                         category = category,
-                        perCategoryEnabled = settings.perOutputCategoryEnabled,
                         shizukuStatus = shizukuStatus,
-                        masterVol = masterVol,
+                        spotlightApp = spotlightModel,
+                        backgroundApps = backgroundModels,
+                        outputDevices = outputDevices,
+                        masterVolume = masterVol,
                         masterMax = masterMax,
+                        onInteraction = { resetDismissTimer() },
                         onAppVolumeChange = { pkg, vol ->
                             resetDismissTimer()
                             shizukuAudioManager.setAppVolume(pkg, vol)
@@ -279,7 +310,11 @@ class VolumeOverlayService : AccessibilityService(), LifecycleOwner, SavedStateR
                             resetDismissTimer()
                             shizukuAudioManager.setMasterVolume(idx)
                         },
-                        onDismiss = { hideOverlay() }
+                        onSetAppOutputDevice = { pkg, dev ->
+                            resetDismissTimer()
+                            shizukuAudioManager.setAppOutputRoute(pkg, dev)
+                        },
+                        onDismiss = { hideOverlay(animated = true) }
                     )
                 }
             }
@@ -294,270 +329,33 @@ class VolumeOverlayService : AccessibilityService(), LifecycleOwner, SavedStateR
         }
     }
 
-    private fun hideOverlay() {
+    private fun hideOverlay(animated: Boolean = true) {
         mainHandler.removeCallbacks(dismissRunnable)
+        mainHandler.removeCallbacks(detachRunnable)
+        if (overlayView == null) return
+        if (!animated) {
+            detachOverlayImmediate()
+            return
+        }
+        overlayVisible.value = false
+        mainHandler.postDelayed(detachRunnable, EXIT_ANIM_MS)
+    }
+
+    private fun detachOverlayImmediate() {
+        mainHandler.removeCallbacks(detachRunnable)
         val view = overlayView ?: return
         overlayView = null
+        overlayVisible.value = false
         try {
             windowManager.removeViewImmediate(view)
         } catch (_: Throwable) {
         }
     }
 
-    @Composable
-    private fun OverlaySideMixerCard(
-        side: PanelSide,
-        foregroundPackage: String?,
-        activeApps: List<ActiveAudioApp>,
-        savedApps: Map<String, SavedAppConfig>,
-        category: OutputCategory,
-        perCategoryEnabled: Boolean,
-        shizukuStatus: ShizukuStatus,
-        masterVol: Int,
-        masterMax: Int,
-        onAppVolumeChange: (String, Float) -> Unit,
-        onMasterVolumeChange: (Int) -> Unit,
-        onDismiss: () -> Unit
-    ) {
-        var visible by remember { mutableStateOf(false) }
-        LaunchedEffect(Unit) { visible = true }
-
-        val topPackage = foregroundPackage
-            ?: activeApps.firstOrNull { it.playerState == 2 }?.packageName
-            ?: activeApps.firstOrNull()?.packageName
-
-        val topActive = topPackage?.let { pkg -> activeApps.firstOrNull { it.packageName == pkg } }
-        val topSaved = topPackage?.let { savedApps[it] }
-        val topVolume = topSaved?.volumeFor(category, perCategoryEnabled)
-            ?: topActive?.volumeMultiplier
-            ?: 1.0f
-
-        val backgroundActive = activeApps.filter { it.packageName != topPackage }.take(4)
-
-        AnimatedVisibility(
-            visible = visible,
-            enter = fadeIn() + slideInHorizontally(initialOffsetX = {
-                if (side == PanelSide.RIGHT) it / 2 else -it / 2
-            })
-        ) {
-            Surface(
-                shape = RoundedCornerShape(26.dp),
-                color = MaterialTheme.colorScheme.surface.copy(alpha = 0.96f),
-                tonalElevation = 10.dp,
-                shadowElevation = 16.dp,
-                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
-                modifier = Modifier.widthIn(min = 264.dp, max = 308.dp)
-            ) {
-                Column(
-                    modifier = Modifier.padding(14.dp),
-                    verticalArrangement = Arrangement.spacedBy(10.dp)
-                ) {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text(
-                                text = "SoundCraft",
-                                style = MaterialTheme.typography.titleSmall,
-                                color = MaterialTheme.colorScheme.primary
-                            )
-                            Text(
-                                text = if (shizukuStatus == ShizukuStatus.CONNECTED) {
-                                    category.label
-                                } else {
-                                    "Master Mode"
-                                },
-                                style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
-                        }
-                        IconButton(onClick = onDismiss) {
-                            Icon(
-                                imageVector = Icons.Rounded.Close,
-                                contentDescription = "Close volume panel"
-                            )
-                        }
-                    }
-
-                    if (topPackage != null) {
-                        val topName = AppCatalogCache.getAppLabel(this@VolumeOverlayService, topPackage)
-                        val pct = (topVolume * 100f).roundToInt()
-                        val muted = topVolume <= 0.01f
-
-                        Surface(
-                            shape = RoundedCornerShape(18.dp),
-                            color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.36f),
-                            border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.45f)),
-                            modifier = Modifier.fillMaxWidth()
-                        ) {
-                            Column(
-                                modifier = Modifier.padding(10.dp),
-                                verticalArrangement = Arrangement.spacedBy(4.dp)
-                            ) {
-                                Row(verticalAlignment = Alignment.CenterVertically) {
-                                    AppIconBadge(
-                                        packageName = topPackage,
-                                        contentDescription = topName,
-                                        size = 32.dp
-                                    )
-                                    Spacer(modifier = Modifier.width(8.dp))
-                                    Column(modifier = Modifier.weight(1f)) {
-                                        Text(
-                                            text = topName,
-                                            style = MaterialTheme.typography.titleSmall,
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis
-                                        )
-                                        Row(verticalAlignment = Alignment.CenterVertically) {
-                                            Icon(
-                                                imageVector = Icons.Rounded.BookmarkAdded,
-                                                contentDescription = "Saved",
-                                                tint = MaterialTheme.colorScheme.primary,
-                                                modifier = Modifier.size(11.dp)
-                                            )
-                                            Spacer(modifier = Modifier.width(4.dp))
-                                            Text(
-                                                text = if (topSaved != null) "Pinned • Foreground" else "Foreground App",
-                                                style = MaterialTheme.typography.labelSmall,
-                                                color = MaterialTheme.colorScheme.primary
-                                            )
-                                        }
-                                    }
-                                    IconButton(
-                                        onClick = {
-                                            onAppVolumeChange(topPackage, if (muted) 1.0f else 0.0f)
-                                        }
-                                    ) {
-                                        Icon(
-                                            imageVector = if (muted) Icons.AutoMirrored.Rounded.VolumeOff else Icons.AutoMirrored.Rounded.VolumeUp,
-                                            contentDescription = if (muted) "Unmute $topName" else "Mute $topName",
-                                            tint = if (muted) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.primary
-                                        )
-                                    }
-                                }
-                                Row(verticalAlignment = Alignment.CenterVertically) {
-                                    StudioSlider(
-                                        value = topVolume,
-                                        onValueChange = { onAppVolumeChange(topPackage, it) },
-                                        modifier = Modifier.weight(1f)
-                                    )
-                                    Spacer(modifier = Modifier.width(6.dp))
-                                    Text(
-                                        text = "$pct%",
-                                        style = MaterialTheme.typography.labelMedium,
-                                        fontWeight = FontWeight.Bold,
-                                        modifier = Modifier.width(36.dp)
-                                    )
-                                }
-                            }
-                        }
-                    }
-
-                    if (backgroundActive.isNotEmpty()) {
-                        LazyColumn(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .heightIn(max = 180.dp),
-                            verticalArrangement = Arrangement.spacedBy(6.dp)
-                        ) {
-                            items(backgroundActive, key = { it.packageName }) { item ->
-                                val name = AppCatalogCache.getAppLabel(this@VolumeOverlayService, item.packageName)
-                                val vol = savedApps[item.packageName]?.volumeFor(category, perCategoryEnabled)
-                                    ?: item.volumeMultiplier
-                                val pct = (vol * 100f).roundToInt()
-                                val muted = vol <= 0.01f
-
-                                Surface(
-                                    shape = RoundedCornerShape(14.dp),
-                                    color = MaterialTheme.colorScheme.surfaceContainer,
-                                    modifier = Modifier.fillMaxWidth()
-                                ) {
-                                    Column(modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)) {
-                                        Row(verticalAlignment = Alignment.CenterVertically) {
-                                            AppIconBadge(
-                                                packageName = item.packageName,
-                                                contentDescription = name,
-                                                size = 24.dp
-                                            )
-                                            Spacer(modifier = Modifier.width(8.dp))
-                                            Text(
-                                                text = name,
-                                                style = MaterialTheme.typography.labelLarge,
-                                                maxLines = 1,
-                                                overflow = TextOverflow.Ellipsis,
-                                                modifier = Modifier.weight(1f)
-                                            )
-                                            IconButton(
-                                                onClick = { onAppVolumeChange(item.packageName, if (muted) 1f else 0f) }
-                                            ) {
-                                                Icon(
-                                                    imageVector = if (muted) Icons.AutoMirrored.Rounded.VolumeOff else Icons.AutoMirrored.Rounded.VolumeUp,
-                                                    contentDescription = "Mute $name",
-                                                    modifier = Modifier.size(16.dp)
-                                                )
-                                            }
-                                            Text(
-                                                text = "$pct%",
-                                                style = MaterialTheme.typography.labelSmall,
-                                                modifier = Modifier.width(32.dp)
-                                            )
-                                        }
-                                        StudioSlider(
-                                            value = vol,
-                                            onValueChange = { onAppVolumeChange(item.packageName, it) },
-                                            modifier = Modifier
-                                                .fillMaxWidth()
-                                                .height(26.dp)
-                                        )
-                                    }
-                                }
-                            }
-                        }
-                    }
-
-                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-
-                    val safeMax = masterMax.coerceAtLeast(1)
-                    val masterFraction = (masterVol.toFloat() / safeMax.toFloat()).coerceIn(0f, 1f)
-                    Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            modifier = Modifier.fillMaxWidth()
-                        ) {
-                            Icon(
-                                imageVector = Icons.AutoMirrored.Rounded.VolumeUp,
-                                contentDescription = "Master Media",
-                                tint = MaterialTheme.colorScheme.secondary,
-                                modifier = Modifier.size(16.dp)
-                            )
-                            Spacer(modifier = Modifier.width(6.dp))
-                            Text(
-                                text = "Master Media",
-                                style = MaterialTheme.typography.labelLarge,
-                                modifier = Modifier.weight(1f)
-                            )
-                            Text(
-                                text = "${(masterFraction * 100f).roundToInt()}%",
-                                style = MaterialTheme.typography.labelMedium,
-                                color = MaterialTheme.colorScheme.secondary
-                            )
-                        }
-                        StudioSlider(
-                            value = masterFraction,
-                            onValueChange = { next -> onMasterVolumeChange((next * safeMax).roundToInt()) },
-                            accentColor = MaterialTheme.colorScheme.secondary,
-                            modifier = Modifier.fillMaxWidth()
-                        )
-                    }
-                }
-            }
-        }
-    }
-
     companion object {
         private const val TAG = "VolumeOverlayService"
-        private const val AUTO_DISMISS_MS = 3_000L
+        private const val AUTO_DISMISS_MS = 4_000L
+        private const val EXIT_ANIM_MS = 200L
         const val ACTION_SHOW_OVERLAY = "com.example.action.SHOW_VOLUME_OVERLAY"
 
         private val IGNORED_PACKAGES = setOf(
