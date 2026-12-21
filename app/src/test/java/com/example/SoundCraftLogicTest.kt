@@ -9,9 +9,11 @@ import com.example.data.SavedAppConfig
 import com.example.data.SavedOutputRoute
 import com.example.data.SoundPreferencesRepository
 import com.example.data.VolumeAutomationRule
+import com.example.shizuku.AudioControlService
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -103,5 +105,23 @@ class SoundCraftLogicTest {
         val updatedSettings = repo.settingsFlow.first()
         assertEquals(com.example.data.ThemeMode.LIGHT, updatedSettings.themeMode)
         assertEquals(false, updatedSettings.crashlyticsEnabled)
+    }
+
+    @Test
+    fun `silence normalization snaps near-zero levels to mute`() {
+        assertEquals(0.0f, AudioControlService.normalizeVolume(-0.1f), 0.0001f)
+        assertEquals(0.0f, AudioControlService.normalizeVolume(0.0f), 0.0001f)
+        assertEquals(0.0f, AudioControlService.normalizeVolume(0.008f), 0.0001f)
+        assertEquals(0.0f, AudioControlService.normalizeVolume(0.01f), 0.0001f)
+        assertEquals(0.05f, AudioControlService.normalizeVolume(0.05f), 0.0001f)
+        assertEquals(0.5f, AudioControlService.normalizeVolume(0.5f), 0.0001f)
+        assertEquals(1.0f, AudioControlService.normalizeVolume(1.2f), 0.0001f)
+
+        assertTrue(AudioControlService.isSilenceLevel(0.0f))
+        assertTrue(AudioControlService.isSilenceLevel(0.008f))
+        assertTrue(AudioControlService.isSilenceLevel(0.01f))
+        assertFalse(AudioControlService.isSilenceLevel(0.05f))
+        assertFalse(AudioControlService.isSilenceLevel(0.5f))
+        assertFalse(AudioControlService.isSilenceLevel(1.0f))
     }
 }

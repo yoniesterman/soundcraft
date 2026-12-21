@@ -21,6 +21,7 @@ import com.example.audio.IAudioPlaybackEventListener
 import com.example.audio.OutputAudioDevice
 import java.util.Collections
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.TimeUnit
 import kotlin.system.exitProcess
 
 @Keep
@@ -42,7 +43,10 @@ class AudioControlService(private val context: Context) : IAudioControlService.S
     private val appliedVolumes = ConcurrentHashMap<String, Float>()
     private val routedDevices = ConcurrentHashMap<String, OutputDeviceTarget>()
     private val unsupportedVolumePackages = Collections.newSetFromMap(ConcurrentHashMap<String, Boolean>())
-    private val knownPlayerIds = Collections.newSetFromMap(ConcurrentHashMap<Int, Boolean>())
+    private val silencedPackages = Collections.newSetFromMap(ConcurrentHashMap<String, Boolean>())
+    private val checkedPlayAudioOpPackages = Collections.newSetFromMap(ConcurrentHashMap<String, Boolean>())
+    private val multiSoundCache = ConcurrentHashMap<String, Boolean>()
+    private val lastPlayerStates = ConcurrentHashMap<Int, Int>()
     private val pidPackageCache = ConcurrentHashMap<Int, String>()
 
     private val packageRegex = Regex("^[a-zA-Z0-9._]+$")
@@ -54,6 +58,7 @@ class AudioControlService(private val context: Context) : IAudioControlService.S
     }
 
     init {
+        enableHiddenApiBypass()
         try {
             audioManager.registerAudioPlaybackCallback(playbackCallback, mainHandler)
         } catch (t: Throwable) {
@@ -61,9 +66,34 @@ class AudioControlService(private val context: Context) : IAudioControlService.S
         }
     }
 
+    @SuppressLint("PrivateApi", "DiscouragedPrivateApi")
+    private fun enableHiddenApiBypass() {
+        try {
+            val forName = Class::class.java.getDeclaredMethod("forName", String::class.java)
+            val getDeclaredMethod = Class::class.java.getDeclaredMethod(
+                "getDeclaredMethod",
+                String::class.java,
+                arrayOf<Class<*>>().javaClass
+            )
+            val vmRuntimeClass = forName.invoke(null, "dalvik.system.VMRuntime") as Class<*>
+            val getRuntime = getDeclaredMethod.invoke(vmRuntimeClass, "getRuntime", null) as java.lang.reflect.Method
+            val setHiddenApiExemptions = getDeclaredMethod.invoke(
+                vmRuntimeClass,
+                "setHiddenApiExemptions",
+                arrayOf<Class<*>>(arrayOf<String>().javaClass)
+            ) as java.lang.reflect.Method
+            val vmRuntime = getRuntime.invoke(null)
+            setHiddenApiExemptions.invoke(vmRuntime, arrayOf("L"))
+            Log.d(TAG, "Hidden API exemptions enabled")
+        } catch (t: Throwable) {
+            Log.w(TAG, "Hidden API exemption unavailable", t)
+        }
+    }
+
     private fun handlePlaybackChanged(configs: List<AudioPlaybackConfiguration>) {
         val currentOutputCategory = getCurrentOutputCategory()
         val seenPlayerIds = HashSet<Int>()
+        val processMap = buildPidToPackageMap()
 
         for (config in configs) {
             val playerId = getPlayerInterfaceId(config)
@@ -71,21 +101,40 @@ class AudioControlService(private val context: Context) : IAudioControlService.S
 
             val uid = getClientUid(config)
             val pid = getClientPid(config)
-            val pkg = resolvePackageName(pid, uid) ?: continue
+            val pkg = processMap[pid] ?: resolvePackageName(pid, uid) ?: continue
+            val state = getPlayerState(config)
+            val previousState = lastPlayerStates.put(playerId, state)
 
-            val isNewPlayer = knownPlayerIds.add(playerId)
-            if (isNewPlayer) {
-                appliedVolumes[pkg]?.let { savedVol ->
+            val isNewPlayer = previousState == null
+            val justStarted = state == PLAYER_STATE_STARTED && previousState != PLAYER_STATE_STARTED
+
+            appliedVolumes[pkg]?.let { savedVol ->
+                val isSilenced = isSilenceLevel(savedVol)
+                if (isSilenced) {
+                    if (!silencedPackages.contains(pkg)) {
+                        setPlayAudioBlocked(pkg, true)
+                    }
+                    // Always enforce 0f on new or playing players for silenced apps
+                    if (isNewPlayer || state == PLAYER_STATE_STARTED) {
+                        applyVolumeToConfig(config, pkg, 0.0f)
+                    }
+                } else if (isNewPlayer || justStarted) {
                     applyVolumeToConfig(config, pkg, savedVol)
                 }
+            }
+
+            if (isNewPlayer || justStarted) {
                 routedDevices[pkg]?.let { savedRoute ->
                     applyDeviceRoutingInternal(pkg, uid, savedRoute)
                 }
+            }
+
+            if (isNewPlayer) {
                 notifyNewPlayback(pkg, uid, currentOutputCategory)
             }
         }
 
-        knownPlayerIds.retainAll(seenPlayerIds)
+        lastPlayerStates.keys.retainAll(seenPlayerIds)
         notifyPlaybackAppsChanged(buildActiveAudioApps(configs))
     }
 
@@ -109,7 +158,8 @@ class AudioControlService(private val context: Context) : IAudioControlService.S
             val pkg = processMap[pid] ?: resolvePackageName(pid, uid) ?: continue
             val playerId = getPlayerInterfaceId(config)
             val state = getPlayerState(config)
-            val supportsVol = !unsupportedVolumePackages.contains(pkg) && hasPlayerProxy(config)
+            val supportsVol = silencedPackages.contains(pkg) ||
+                (!unsupportedVolumePackages.contains(pkg) && hasVolumeHandle(config))
             val currentMultiplier = appliedVolumes[pkg] ?: 1.0f
             val route = routedDevices[pkg]
 
@@ -123,7 +173,7 @@ class AudioControlService(private val context: Context) : IAudioControlService.S
                     playerState = state,
                     volumeMultiplier = currentMultiplier,
                     supportsVolumeControl = supportsVol,
-                    multiSoundEnabled = isMultiSoundEnabled(pkg),
+                    multiSoundEnabled = multiSoundCache.getOrPut(pkg) { queryMultiSoundEnabled(pkg) },
                     routedDeviceId = route?.id ?: -1,
                     routedDeviceName = route?.name ?: ""
                 )
@@ -134,14 +184,31 @@ class AudioControlService(private val context: Context) : IAudioControlService.S
     }
 
     override fun setAppVolume(packageName: String, volume: Float): Boolean {
-        val clamped = volume.coerceIn(0.0f, 1.0f)
-        appliedVolumes[packageName] = clamped
+        val normalized = normalizeVolume(volume)
+        appliedVolumes[packageName] = normalized
+        val shouldSilence = isSilenceLevel(normalized)
+
+        var opApplied = false
+        if (shouldSilence) {
+            if (!silencedPackages.contains(packageName)) {
+                opApplied = setPlayAudioBlocked(packageName, true)
+            } else {
+                opApplied = true
+            }
+            checkedPlayAudioOpPackages.add(packageName)
+        } else {
+            val needsClear = silencedPackages.contains(packageName) ||
+                (checkedPlayAudioOpPackages.add(packageName) && isPlayAudioBlocked(packageName))
+            if (needsClear) {
+                setPlayAudioBlocked(packageName, false)
+            }
+        }
 
         val configs = try {
             audioManager.activePlaybackConfigurations
         } catch (t: Throwable) {
             Log.w(TAG, "Failed to get active playback configurations", t)
-            return false
+            return opApplied
         }
 
         var appliedAny = false
@@ -154,18 +221,20 @@ class AudioControlService(private val context: Context) : IAudioControlService.S
             val pkg = processMap[pid] ?: resolvePackageName(pid, uid)
             if (pkg == packageName) {
                 hadTargetPlayer = true
-                if (applyVolumeToConfig(config, packageName, clamped)) {
+                if (applyVolumeToConfig(config, packageName, normalized)) {
                     appliedAny = true
                 }
             }
         }
 
-        return appliedAny || !hadTargetPlayer
+        return (shouldSilence && opApplied) || appliedAny || !hadTargetPlayer
     }
 
     override fun resetAppVolume(packageName: String): Boolean {
         appliedVolumes.remove(packageName)
         unsupportedVolumePackages.remove(packageName)
+        setPlayAudioBlocked(packageName, false)
+        checkedPlayAudioOpPackages.add(packageName)
         val result = setAppVolume(packageName, 1.0f)
         appliedVolumes.remove(packageName)
         return result
@@ -176,51 +245,122 @@ class AudioControlService(private val context: Context) : IAudioControlService.S
         packageName: String,
         volume: Float
     ): Boolean {
-        return try {
+        val proxyOk = try {
             val proxy = getPlayerProxy(config)
-            if (proxy == null) {
-                unsupportedVolumePackages.add(packageName)
-                false
-            } else {
+            if (proxy != null) {
                 val setVolumeMethod = proxy.javaClass.getMethod("setVolume", Float::class.javaPrimitiveType)
                 setVolumeMethod.isAccessible = true
                 setVolumeMethod.invoke(proxy, volume)
-                unsupportedVolumePackages.remove(packageName)
                 true
+            } else {
+                false
             }
         } catch (t: Throwable) {
-            Log.w(TAG, "PlayerProxy.setVolume failed for $packageName (likely native/AAudio stream)", t)
-            unsupportedVolumePackages.add(packageName)
+            Log.w(TAG, "PlayerProxy.setVolume failed for $packageName: ${t.message}")
             false
         }
+
+        if (proxyOk) {
+            unsupportedVolumePackages.remove(packageName)
+            return true
+        }
+
+        // Fallback: call IPlayer.setVolume(float) directly on AudioPlaybackConfiguration
+        val iPlayerOk = try {
+            val iPlayer = getIPlayer(config)
+            if (iPlayer != null) {
+                val setVolumeMethod = iPlayer.javaClass.getMethod("setVolume", Float::class.javaPrimitiveType)
+                setVolumeMethod.isAccessible = true
+                setVolumeMethod.invoke(iPlayer, volume)
+                true
+            } else {
+                false
+            }
+        } catch (t: Throwable) {
+            Log.w(TAG, "IPlayer.setVolume failed for $packageName: ${t.message}")
+            false
+        }
+
+        if (iPlayerOk) {
+            unsupportedVolumePackages.remove(packageName)
+            return true
+        }
+
+        unsupportedVolumePackages.add(packageName)
+        return false
+    }
+
+    private fun setPlayAudioBlocked(packageName: String, blocked: Boolean): Boolean {
+        if (!packageRegex.matches(packageName)) return false
+        val mode = if (blocked) "ignore" else "default"
+        val commands = listOf(
+            arrayOf("appops", "set", packageName, "PLAY_AUDIO", mode),
+            arrayOf("cmd", "appops", "set", packageName, "PLAY_AUDIO", mode)
+        )
+        for (cmd in commands) {
+            val (exitCode, output) = runShellCommand(*cmd)
+            if (exitCode == 0) {
+                if (blocked) {
+                    silencedPackages.add(packageName)
+                } else {
+                    silencedPackages.remove(packageName)
+                }
+                Log.i(TAG, "PLAY_AUDIO -> $mode for $packageName")
+                return true
+            } else {
+                Log.w(TAG, "PLAY_AUDIO cmd failed ($exitCode) for $packageName: $output")
+            }
+        }
+        return false
+    }
+
+    private fun isPlayAudioBlocked(packageName: String): Boolean {
+        if (!packageRegex.matches(packageName)) return false
+        val (exitCode, output) = runShellCommand("appops", "get", packageName, "PLAY_AUDIO")
+        if (exitCode != 0) return false
+        val blocked = output.contains("ignore", ignoreCase = true) || output.contains("deny", ignoreCase = true)
+        if (blocked) silencedPackages.add(packageName) else silencedPackages.remove(packageName)
+        return blocked
     }
 
     override fun setMultiSoundEnabled(packageName: String, enabled: Boolean): Boolean {
         if (!packageRegex.matches(packageName)) return false
         val mode = if (enabled) "ignore" else "default"
-        return try {
-            val process = ProcessBuilder("appops", "set", packageName, "TAKE_AUDIO_FOCUS", mode)
-                .redirectErrorStream(true)
-                .start()
-            val exitCode = process.waitFor()
-            exitCode == 0
-        } catch (t: Throwable) {
-            Log.w(TAG, "Failed to set TAKE_AUDIO_FOCUS appop for $packageName", t)
-            false
+        val (exitCode, output) = runShellCommand("appops", "set", packageName, "TAKE_AUDIO_FOCUS", mode)
+        val success = exitCode == 0
+        if (success) {
+            multiSoundCache[packageName] = enabled
+        } else {
+            Log.w(TAG, "Failed to set TAKE_AUDIO_FOCUS for $packageName ($exitCode): $output")
         }
+        return success
     }
 
     override fun isMultiSoundEnabled(packageName: String): Boolean {
         if (!packageRegex.matches(packageName)) return false
+        return multiSoundCache.getOrPut(packageName) { queryMultiSoundEnabled(packageName) }
+    }
+
+    private fun queryMultiSoundEnabled(packageName: String): Boolean {
+        val (exitCode, output) = runShellCommand("appops", "get", packageName, "TAKE_AUDIO_FOCUS")
+        return exitCode == 0 && output.contains("ignore", ignoreCase = true)
+    }
+
+    private fun runShellCommand(vararg command: String): Pair<Int, String> {
         return try {
-            val process = ProcessBuilder("appops", "get", packageName, "TAKE_AUDIO_FOCUS")
+            val process = ProcessBuilder(*command)
                 .redirectErrorStream(true)
                 .start()
             val output = process.inputStream.bufferedReader().use { it.readText() }
-            process.waitFor()
-            output.contains("ignore", ignoreCase = true)
+            val finished = process.waitFor(3, TimeUnit.SECONDS)
+            if (!finished) {
+                process.destroyForcibly()
+                return -1 to "timeout"
+            }
+            process.exitValue() to output
         } catch (t: Throwable) {
-            false
+            Log.w(TAG, "Shell command failed: ${command.joinToString(" ")}", t)
+            -1 to (t.message ?: "error")
         }
     }
 
@@ -693,13 +833,26 @@ class AudioControlService(private val context: Context) : IAudioControlService.S
 
     private fun getPlayerProxy(config: AudioPlaybackConfiguration): Any? {
         return try {
-            AudioPlaybackConfiguration::class.java.getMethod("getPlayerProxy").invoke(config)
+            val method = AudioPlaybackConfiguration::class.java.getMethod("getPlayerProxy")
+            method.isAccessible = true
+            method.invoke(config)
         } catch (_: Throwable) {
             null
         }
     }
 
-    private fun hasPlayerProxy(config: AudioPlaybackConfiguration): Boolean = getPlayerProxy(config) != null
+    private fun getIPlayer(config: AudioPlaybackConfiguration): Any? {
+        return try {
+            val method = AudioPlaybackConfiguration::class.java.getMethod("getIPlayer")
+            method.isAccessible = true
+            method.invoke(config)
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
+    private fun hasVolumeHandle(config: AudioPlaybackConfiguration): Boolean =
+        getPlayerProxy(config) != null || getIPlayer(config) != null
 
     private fun mapDeviceCategory(type: Int): Int? = when (type) {
         AudioDeviceInfo.TYPE_BUILTIN_SPEAKER -> OutputAudioDevice.CATEGORY_SPEAKER
@@ -735,5 +888,13 @@ class AudioControlService(private val context: Context) : IAudioControlService.S
     companion object {
         private const val TAG = "SoundCraftUserService"
         private const val PLAYER_STATE_STARTED = 2
+        const val SILENCE_THRESHOLD = 0.01f
+
+        fun normalizeVolume(volume: Float): Float {
+            val clamped = volume.coerceIn(0.0f, 1.0f)
+            return if (clamped <= SILENCE_THRESHOLD) 0.0f else clamped
+        }
+
+        fun isSilenceLevel(volume: Float): Boolean = volume <= SILENCE_THRESHOLD
     }
 }

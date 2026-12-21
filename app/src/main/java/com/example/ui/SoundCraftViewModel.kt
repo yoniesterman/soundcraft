@@ -206,9 +206,7 @@ class SoundCraftViewModel(application: Application) : AndroidViewModel(applicati
     }
 
     fun removeSavedApp(packageName: String) {
-        viewModelScope.launch {
-            repository.removeSavedApp(packageName)
-        }
+        shizukuAudioManager.removeSavedApp(packageName)
     }
 
     fun addAppToMixer(packageName: String, initialVolume: Float = 0.8f) {
@@ -317,6 +315,7 @@ class SoundCraftViewModel(application: Application) : AndroidViewModel(applicati
     fun setPerOutputCategoryEnabled(enabled: Boolean) {
         viewModelScope.launch {
             repository.updateSettings { it.copy(perOutputCategoryEnabled = enabled) }
+            shizukuAudioManager.syncSavedConfigs()
         }
     }
 

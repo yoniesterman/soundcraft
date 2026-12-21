@@ -557,7 +557,31 @@ private fun AppMixerCard(
                             overflow = TextOverflow.Ellipsis,
                             modifier = Modifier.weight(1f, fill = false)
                         )
-                        if (item.isPlaying) {
+                        if (muted && shizukuConnected) {
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Surface(
+                                shape = RoundedCornerShape(8.dp),
+                                color = MaterialTheme.colorScheme.errorContainer
+                            ) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp)
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.AutoMirrored.Rounded.VolumeOff,
+                                        contentDescription = "Silenced",
+                                        tint = MaterialTheme.colorScheme.error,
+                                        modifier = Modifier.size(12.dp)
+                                    )
+                                    Spacer(modifier = Modifier.width(3.dp))
+                                    Text(
+                                        text = "SILENCED",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onErrorContainer
+                                    )
+                                }
+                            }
+                        } else if (item.isPlaying) {
                             Spacer(modifier = Modifier.width(8.dp))
                             Surface(
                                 shape = RoundedCornerShape(8.dp),
@@ -613,15 +637,31 @@ private fun AppMixerCard(
             StudioSlider(
                 value = item.currentVolume,
                 onValueChange = onVolumeChange,
-                enabled = item.supportsVolumeControl || !item.isActiveSession,
+                enabled = true,
                 modifier = Modifier
                     .fillMaxWidth()
                     .testTag("app_slider_${item.packageName}")
             )
 
-            AnimatedVisibility(visible = !item.supportsVolumeControl && item.isActiveSession && shizukuConnected) {
+            AnimatedVisibility(visible = muted && shizukuConnected) {
                 Text(
-                    text = "This player uses native/low-latency audio (AAudio) that ignores PlayerProxy volume.",
+                    text = "Silenced via system PLAY_AUDIO block (blocks SFX & native audio).",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.error
+                )
+            }
+
+            AnimatedVisibility(visible = muted && !shizukuConnected) {
+                Text(
+                    text = "Connect Shizuku to enforce system-level silence for this app.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.secondary
+                )
+            }
+
+            AnimatedVisibility(visible = !muted && !item.supportsVolumeControl && item.isActiveSession && shizukuConnected) {
+                Text(
+                    text = "Partial volume is ignored by native/AAudio players. Drag to 0% (Mute) to silence via system PLAY_AUDIO.",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.secondary
                 )

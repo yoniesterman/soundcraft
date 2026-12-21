@@ -25,6 +25,8 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.drop
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import rikka.shizuku.Shizuku
 
@@ -45,6 +47,7 @@ class ShizukuAudioManager private constructor(private val context: Context) {
 
     private var remoteService: IAudioControlService? = null
     private var listenersRegistered = false
+    private var outputCategoryObserverStarted = false
     private var isBound = false
 
     private val _status = MutableStateFlow(ShizukuStatus.STOPPED)
@@ -107,7 +110,9 @@ class ShizukuAudioManager private constructor(private val context: Context) {
             scope.launch {
                 val settings = repository.getSettingsOnce()
                 val saved = repository.getSavedAppOnce(packageName) ?: return@launch
-                val targetVol = saved.volumeFor(category, settings.perOutputCategoryEnabled)
+                val targetVol = AudioControlService.normalizeVolume(
+                    saved.volumeFor(category, settings.perOutputCategoryEnabled)
+                )
                 try {
                     remoteService?.setAppVolume(packageName, targetVol)
                 } catch (_: Throwable) {
@@ -180,6 +185,18 @@ class ShizukuAudioManager private constructor(private val context: Context) {
                 Shizuku.addRequestPermissionResultListener(permissionResultListener)
             } catch (t: Throwable) {
                 Log.w(TAG, "Unable to attach Shizuku listeners", t)
+            }
+        }
+        if (!outputCategoryObserverStarted) {
+            outputCategoryObserverStarted = true
+            scope.launch {
+                _currentOutputCategory
+                    .drop(1)
+                    .collect {
+                        if (remoteService != null) {
+                            syncSavedConfigsToService()
+                        }
+                    }
             }
         }
         evaluateShizukuState()
@@ -264,6 +281,13 @@ class ShizukuAudioManager private constructor(private val context: Context) {
         }
     }
 
+    fun syncSavedConfigs() {
+        scope.launch {
+            syncSavedConfigsToService()
+            refreshFromRemote()
+        }
+    }
+
     private suspend fun syncSavedConfigsToService() {
         val svc = remoteService ?: return
         val settings = repository.getSettingsOnce()
@@ -273,23 +297,20 @@ class ShizukuAudioManager private constructor(private val context: Context) {
             detectLocalOutputCategory()
         }
         _currentOutputCategory.value = category
-        val savedApps = repository.savedAppsFlow.let {
-            val map = mutableMapOf<String, com.example.data.SavedAppConfig>()
-            val active = try {
-                svc.activeAudioApps
-            } catch (_: Throwable) {
-                emptyList()
-            }
-            for (app in active) {
-                repository.getSavedAppOnce(app.packageName)?.let { map[app.packageName] = it }
-            }
-            map
-        }
+        val savedApps = repository.savedAppsFlow.first()
         for ((pkg, cfg) in savedApps) {
-            val targetVol = cfg.volumeFor(category, settings.perOutputCategoryEnabled)
+            val targetVol = AudioControlService.normalizeVolume(
+                cfg.volumeFor(category, settings.perOutputCategoryEnabled)
+            )
             try {
                 svc.setAppVolume(pkg, targetVol)
             } catch (_: Throwable) {
+            }
+            if (cfg.multiSoundEnabled) {
+                try {
+                    svc.setMultiSoundEnabled(pkg, true)
+                } catch (_: Throwable) {
+                }
             }
             cfg.outputRoute?.let { route ->
                 try {
@@ -327,15 +348,15 @@ class ShizukuAudioManager private constructor(private val context: Context) {
     }
 
     fun setAppVolume(packageName: String, volume: Float) {
-        val clamped = volume.coerceIn(0f, 1f)
+        val normalized = AudioControlService.normalizeVolume(volume)
         scope.launch {
-            val settings = repository.getSettingsOnce()
-            val category = _currentOutputCategory.value
-            repository.setAppVolume(packageName, clamped, category, settings.perOutputCategoryEnabled)
             try {
-                remoteService?.setAppVolume(packageName, clamped)
+                remoteService?.setAppVolume(packageName, normalized)
             } catch (_: Throwable) {
             }
+            val settings = repository.getSettingsOnce()
+            val category = _currentOutputCategory.value
+            repository.setAppVolume(packageName, normalized, category, settings.perOutputCategoryEnabled)
             refreshFromRemote()
         }
     }
@@ -347,6 +368,17 @@ class ShizukuAudioManager private constructor(private val context: Context) {
                 remoteService?.resetAppVolume(packageName)
             } catch (_: Throwable) {
             }
+            refreshFromRemote()
+        }
+    }
+
+    fun removeSavedApp(packageName: String) {
+        scope.launch {
+            try {
+                remoteService?.resetAppVolume(packageName)
+            } catch (_: Throwable) {
+            }
+            repository.removeSavedApp(packageName)
             refreshFromRemote()
         }
     }
@@ -433,9 +465,10 @@ class ShizukuAudioManager private constructor(private val context: Context) {
         }
 
         for ((pkg, vol) in rule.appVolumes) {
-            repository.setAppVolume(pkg, vol, category, settings.perOutputCategoryEnabled)
+            val normalized = AudioControlService.normalizeVolume(vol)
+            repository.setAppVolume(pkg, normalized, category, settings.perOutputCategoryEnabled)
             try {
-                remoteService?.setAppVolume(pkg, vol)
+                remoteService?.setAppVolume(pkg, normalized)
             } catch (_: Throwable) {
             }
         }
