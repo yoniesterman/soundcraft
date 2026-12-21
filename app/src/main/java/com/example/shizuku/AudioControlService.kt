@@ -57,12 +57,28 @@ class AudioControlService(private val context: Context) : IAudioControlService.S
         }
     }
 
+    @Volatile
+    private var defaultCallTarget: OutputDeviceTarget? = null
+
+    private val modeChangedListener = AudioManager.OnModeChangedListener { mode ->
+        if (mode == AudioManager.MODE_IN_CALL || mode == AudioManager.MODE_IN_COMMUNICATION) {
+            defaultCallTarget?.let { target ->
+                applyCallDeviceRouting(target)
+            }
+        }
+    }
+
     init {
         enableHiddenApiBypass()
         try {
             audioManager.registerAudioPlaybackCallback(playbackCallback, mainHandler)
         } catch (t: Throwable) {
             Log.w(TAG, "Failed to register AudioPlaybackCallback", t)
+        }
+        try {
+            audioManager.addOnModeChangedListener(context.mainExecutor, modeChangedListener)
+        } catch (t: Throwable) {
+            Log.w(TAG, "Failed to register OnModeChangedListener", t)
         }
     }
 
@@ -636,21 +652,107 @@ class AudioControlService(private val context: Context) : IAudioControlService.S
 
     @SuppressLint("PrivateApi")
     private fun clearPreferredMediaStrategy(): Boolean {
+        return clearPreferredStrategyForUsage(AudioAttributes.USAGE_MEDIA)
+    }
+
+    override fun setDefaultCallBluetoothDevice(
+        deviceId: Int,
+        deviceType: Int,
+        deviceAddress: String,
+        deviceName: String
+    ): Boolean {
+        val target = OutputDeviceTarget(deviceId, deviceType, deviceAddress, deviceName)
+        defaultCallTarget = target
+        return applyCallDeviceRouting(target)
+    }
+
+    override fun clearDefaultCallBluetoothDevice(): Boolean {
+        defaultCallTarget = null
+        var cleared = false
+        try {
+            audioManager.clearCommunicationDevice()
+            cleared = true
+        } catch (t: Throwable) {
+            Log.d(TAG, "clearCommunicationDevice unavailable: ${t.message}")
+        }
+        cleared = clearPreferredStrategyForUsage(AudioAttributes.USAGE_VOICE_COMMUNICATION) || cleared
+        return cleared || true
+    }
+
+    private fun applyCallDeviceRouting(target: OutputDeviceTarget): Boolean {
+        var routed = false
+        try {
+            val commDevices = audioManager.availableCommunicationDevices
+            val match = commDevices.firstOrNull { dev ->
+                target.address.isNotBlank() && dev.address.equals(target.address, ignoreCase = true)
+            } ?: commDevices.firstOrNull { dev ->
+                target.name.isNotBlank() && dev.productName?.toString()?.equals(target.name, ignoreCase = true) == true
+            } ?: commDevices.firstOrNull { dev ->
+                dev.id == target.id
+            }
+            if (match != null) {
+                routed = audioManager.setCommunicationDevice(match)
+            }
+        } catch (t: Throwable) {
+            Log.d(TAG, "setCommunicationDevice failed: ${t.message}")
+        }
+
+        if (setPreferredStrategyForUsage(AudioAttributes.USAGE_VOICE_COMMUNICATION, target)) {
+            routed = true
+        }
+        return routed
+    }
+
+    @SuppressLint("PrivateApi")
+    private fun setPreferredStrategyForUsage(usage: Int, target: OutputDeviceTarget): Boolean {
         return try {
             val strategyClass = Class.forName("android.media.audiopolicy.AudioProductStrategy")
             val strategies = strategyClass.getMethod("getAudioProductStrategies")
                 .invoke(null) as? List<*> ?: return false
             val supportsMethod = strategyClass.getMethod("supportsAudioAttributes", AudioAttributes::class.java)
-            val mediaAttr = AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_MEDIA).build()
-            val mediaStrategy = strategies.firstOrNull { strategy ->
-                strategy != null && (supportsMethod.invoke(strategy, mediaAttr) as? Boolean == true)
+            val attr = AudioAttributes.Builder().setUsage(usage).build()
+            val matchedStrategy = strategies.firstOrNull { strategy ->
+                strategy != null && (supportsMethod.invoke(strategy, attr) as? Boolean == true)
+            } ?: return false
+
+            val deviceAttrClass = Class.forName("android.media.AudioDeviceAttributes")
+            val roleOutput = deviceAttrClass.getField("ROLE_OUTPUT").getInt(null)
+            val ctor = deviceAttrClass.getConstructor(
+                Int::class.javaPrimitiveType,
+                Int::class.javaPrimitiveType,
+                String::class.java
+            )
+            val deviceAttributes = ctor.newInstance(roleOutput, target.type, target.address)
+
+            val setPreferred = AudioManager::class.java.getMethod(
+                "setPreferredDeviceForStrategy",
+                strategyClass,
+                deviceAttrClass
+            )
+            setPreferred.invoke(audioManager, matchedStrategy, deviceAttributes) as? Boolean ?: false
+        } catch (t: Throwable) {
+            Log.d(TAG, "setPreferredDeviceForStrategy(usage=$usage) failed: ${t.message}")
+            false
+        }
+    }
+
+    @SuppressLint("PrivateApi")
+    private fun clearPreferredStrategyForUsage(usage: Int): Boolean {
+        return try {
+            val strategyClass = Class.forName("android.media.audiopolicy.AudioProductStrategy")
+            val strategies = strategyClass.getMethod("getAudioProductStrategies")
+                .invoke(null) as? List<*> ?: return false
+            val supportsMethod = strategyClass.getMethod("supportsAudioAttributes", AudioAttributes::class.java)
+            val attr = AudioAttributes.Builder().setUsage(usage).build()
+            val matchedStrategy = strategies.firstOrNull { strategy ->
+                strategy != null && (supportsMethod.invoke(strategy, attr) as? Boolean == true)
             } ?: return false
 
             val clearPreferred = AudioManager::class.java.getMethod(
                 "clearPreferredDeviceForStrategy",
                 strategyClass
             )
-            clearPreferred.invoke(audioManager, mediaStrategy) as? Boolean ?: false
+            clearPreferred.invoke(audioManager, matchedStrategy) as? Boolean ?: false
         } catch (t: Throwable) {
             false
         }
@@ -693,6 +795,16 @@ class AudioControlService(private val context: Context) : IAudioControlService.S
         audioManager.setStreamVolume(AudioManager.STREAM_MUSIC, clamped, 0)
     }
 
+    override fun getCallVolume(): Int = audioManager.getStreamVolume(AudioManager.STREAM_VOICE_CALL)
+
+    override fun getCallMaxVolume(): Int = audioManager.getStreamMaxVolume(AudioManager.STREAM_VOICE_CALL)
+
+    override fun setCallVolume(index: Int) {
+        val max = getCallMaxVolume().coerceAtLeast(1)
+        val clamped = index.coerceIn(0, max)
+        audioManager.setStreamVolume(AudioManager.STREAM_VOICE_CALL, clamped, 0)
+    }
+
     override fun registerListener(listener: IAudioPlaybackEventListener?) {
         if (listener != null) {
             listeners.register(listener)
@@ -708,6 +820,10 @@ class AudioControlService(private val context: Context) : IAudioControlService.S
     override fun destroy() {
         try {
             audioManager.unregisterAudioPlaybackCallback(playbackCallback)
+        } catch (_: Throwable) {
+        }
+        try {
+            audioManager.removeOnModeChangedListener(modeChangedListener)
         } catch (_: Throwable) {
         }
         listeners.kill()

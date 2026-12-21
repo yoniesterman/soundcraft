@@ -32,18 +32,47 @@ data class SavedAppConfig(
     val speakerVolume: Float = 1.0f,
     val bluetoothVolume: Float = 1.0f,
     val wiredVolume: Float = 1.0f,
+    val bluetoothDeviceVolumes: Map<String, Float> = emptyMap(),
     val multiSoundEnabled: Boolean = false,
     val outputRoute: SavedOutputRoute? = null
 ) {
-    fun volumeFor(category: OutputCategory, perCategoryEnabled: Boolean): Float {
+    fun volumeFor(
+        category: OutputCategory,
+        perCategoryEnabled: Boolean,
+        bluetoothDeviceName: String? = null
+    ): Float {
         if (!perCategoryEnabled) return defaultVolume
+        if (category == OutputCategory.BLUETOOTH && !bluetoothDeviceName.isNullOrBlank()) {
+            val normalizedKey = normalizeBluetoothDeviceKey(bluetoothDeviceName)
+            bluetoothDeviceVolumes[normalizedKey]?.let { return it }
+        }
         return when (category) {
             OutputCategory.SPEAKER -> speakerVolume
             OutputCategory.BLUETOOTH -> bluetoothVolume
             OutputCategory.WIRED_USB -> wiredVolume
         }
     }
+
+    companion object {
+        fun normalizeBluetoothDeviceKey(name: String): String = name.trim().lowercase()
+    }
 }
+
+data class SoundProfile(
+    val id: String,
+    val name: String,
+    val masterVolumePercent: Int = 60,
+    val appVolumes: Map<String, Float> = emptyMap(),
+    val isBuiltIn: Boolean = false
+)
+
+data class ImportBackupResult(
+    val success: Boolean,
+    val savedAppsCount: Int = 0,
+    val rulesCount: Int = 0,
+    val profilesCount: Int = 0,
+    val errorMessage: String? = null
+)
 
 enum class RuleTriggerType {
     TIME,
@@ -87,5 +116,6 @@ data class AppSettings(
     val rebootReminderEnabled: Boolean = true,
     val locationAutoCheckEnabled: Boolean = true,
     val dynamicColorEnabled: Boolean = false,
-    val crashlyticsEnabled: Boolean = true
+    val crashlyticsEnabled: Boolean = true,
+    val defaultCallBluetoothDevice: SavedOutputRoute? = null
 )

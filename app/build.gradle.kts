@@ -17,8 +17,8 @@ android {
     applicationId = "com.aistudio.soundcraft.pxlrsa"
     minSdk = 33
     targetSdk = 37
-    versionCode = 10
-    versionName = "1.3.6"
+    versionCode = 12
+    versionName = "1.4.0"
 
     testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
   }

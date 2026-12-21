@@ -17,12 +17,17 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Add
+import androidx.compose.material.icons.rounded.BluetoothAudio
+import androidx.compose.material.icons.rounded.Call
+import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.Clear
 import androidx.compose.material.icons.rounded.SpeakerGroup
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.FilledTonalButton
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -39,6 +44,7 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.example.audio.OutputAudioDevice
+import com.example.data.SavedOutputRoute
 import com.example.shizuku.ShizukuStatus
 import com.example.ui.AppMixerItemUi
 import com.example.ui.SoundCraftUiState
@@ -52,6 +58,7 @@ fun RoutingScreen(
     state: SoundCraftUiState,
     onAddApp: (String) -> Unit,
     onSetAppOutputDevice: (String, OutputAudioDevice?) -> Unit,
+    onSetDefaultCallBluetoothDevice: (OutputAudioDevice?) -> Unit,
     modifier: Modifier = Modifier
 ) {
     var showAppPicker by remember { mutableStateOf(false) }
@@ -62,6 +69,9 @@ fun RoutingScreen(
     }
     val unroutedApps = remember(state.mixerItems) {
         state.mixerItems.filter { it.routedDeviceName.isBlank() }
+    }
+    val bluetoothDevices = remember(state.outputDevices) {
+        state.outputDevices.filter { it.category == OutputAudioDevice.CATEGORY_BLUETOOTH }
     }
 
     LazyColumn(
@@ -102,6 +112,15 @@ fun RoutingScreen(
                     )
                 }
             }
+        }
+
+        item(key = "default_call_bluetooth_card") {
+            DefaultCallBluetoothCard(
+                bluetoothDevices = bluetoothDevices,
+                selectedRoute = state.settings.defaultCallBluetoothDevice,
+                shizukuConnected = state.shizukuStatus == ShizukuStatus.CONNECTED,
+                onSelectDevice = onSetDefaultCallBluetoothDevice
+            )
         }
 
         item(key = "connected_devices_strip") {
@@ -350,3 +369,127 @@ private fun RoutedAppCard(
         }
     }
 }
+
+@Composable
+private fun DefaultCallBluetoothCard(
+    bluetoothDevices: List<OutputAudioDevice>,
+    selectedRoute: SavedOutputRoute?,
+    shizukuConnected: Boolean,
+    onSelectDevice: (OutputAudioDevice?) -> Unit
+) {
+    Card(
+        shape = MaterialTheme.shapes.large,
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerHigh),
+        modifier = Modifier
+            .fillMaxWidth()
+            .testTag("default_call_bt_card")
+    ) {
+        Column(
+            modifier = Modifier.padding(18.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Icon(
+                    imageVector = Icons.Rounded.Call,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.primary
+                )
+                Spacer(modifier = Modifier.width(10.dp))
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = "Default Call Bluetooth Device",
+                        style = MaterialTheme.typography.titleMedium
+                    )
+                    Text(
+                        text = if (selectedRoute != null) {
+                            "Prefer ${selectedRoute.deviceName} for phone & voice calls"
+                        } else {
+                            "Following Pixel system call routing"
+                        },
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+            }
+
+            LazyRow(
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                item(key = "call_route_system_default") {
+                    val isDefaultSelected = selectedRoute == null
+                    FilterChip(
+                        selected = isDefaultSelected,
+                        onClick = { onSelectDevice(null) },
+                        label = { Text("System Default") },
+                        leadingIcon = if (isDefaultSelected) {
+                            {
+                                Icon(
+                                    imageVector = Icons.Rounded.CheckCircle,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                            }
+                        } else null,
+                        colors = FilterChipDefaults.filterChipColors(
+                            selectedContainerColor = MaterialTheme.colorScheme.primaryContainer
+                        ),
+                        modifier = Modifier.testTag("call_bt_system_default")
+                    )
+                }
+
+                items(bluetoothDevices, key = { "call_bt_${it.id}_${it.address}_${it.productName}" }) { dev ->
+                    val matchesSelected = selectedRoute != null && (
+                        (selectedRoute.deviceAddress.isNotBlank() && selectedRoute.deviceAddress.equals(dev.address, ignoreCase = true)) ||
+                            (selectedRoute.deviceName.isNotBlank() && selectedRoute.deviceName.equals(dev.productName, ignoreCase = true)) ||
+                            selectedRoute.deviceId == dev.id
+                        )
+                    FilterChip(
+                        selected = matchesSelected,
+                        onClick = { onSelectDevice(dev) },
+                        label = {
+                            Text(
+                                text = dev.productName,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        },
+                        leadingIcon = {
+                            Icon(
+                                imageVector = if (matchesSelected) Icons.Rounded.CheckCircle else Icons.Rounded.BluetoothAudio,
+                                contentDescription = null,
+                                modifier = Modifier.size(16.dp)
+                            )
+                        },
+                        colors = FilterChipDefaults.filterChipColors(
+                            selectedContainerColor = MaterialTheme.colorScheme.primaryContainer
+                        ),
+                        modifier = Modifier.testTag("call_bt_${dev.id}")
+                    )
+                }
+            }
+
+            if (bluetoothDevices.isEmpty()) {
+                Text(
+                    text = if (selectedRoute != null) {
+                        "Saved target: ${selectedRoute.deviceName} (will apply when reconnected)."
+                    } else {
+                        "Connect a Bluetooth headset or earbuds to set a default call device."
+                    },
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+
+            Text(
+                text = if (shizukuConnected) {
+                    "Applied via setCommunicationDevice when calls begin. Android Telecom or Pixel Bluetooth Phone Calls settings may still take priority on some calls."
+                } else {
+                    "Connect Shizuku on the Mixer tab to apply automatic call routing when calls start."
+                },
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+        }
+    }
+}
+

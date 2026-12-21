@@ -18,6 +18,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -25,7 +26,9 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.VolumeOff
 import androidx.compose.material.icons.automirrored.rounded.VolumeUp
 import androidx.compose.material.icons.rounded.Add
+import androidx.compose.material.icons.rounded.BookmarkAdd
 import androidx.compose.material.icons.rounded.CheckCircle
+import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.GraphicEq
 import androidx.compose.material.icons.rounded.Layers
@@ -35,6 +38,7 @@ import androidx.compose.material.icons.rounded.RestartAlt
 import androidx.compose.material.icons.rounded.SpeakerGroup
 import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material.icons.rounded.WarningAmber
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.AssistChip
 import androidx.compose.material3.AssistChipDefaults
 import androidx.compose.material3.Button
@@ -42,10 +46,13 @@ import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.FilledTonalButton
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
@@ -65,6 +72,8 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.example.audio.OutputAudioDevice
+import com.example.data.OutputCategory
+import com.example.data.SoundProfile
 import com.example.shizuku.ShizukuStatus
 import com.example.ui.AppMixerItemUi
 import com.example.ui.SoundCraftUiState
@@ -92,10 +101,14 @@ fun MixerScreen(
     onAddApp: (String) -> Unit,
     onSetMultiSound: (String, Boolean) -> Unit,
     onSetAppOutputDevice: (String, OutputAudioDevice?) -> Unit,
+    onApplyProfile: (SoundProfile) -> Unit,
+    onSaveProfile: (String) -> Unit,
+    onDeleteProfile: (String) -> Unit,
     modifier: Modifier = Modifier
 ) {
     var showAppPicker by remember { mutableStateOf(false) }
     var routingTargetItem by remember { mutableStateOf<AppMixerItemUi?>(null) }
+    var showSaveProfileDialog by remember { mutableStateOf(false) }
 
     val notificationLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestPermission()
@@ -131,7 +144,26 @@ fun MixerScreen(
             )
         }
 
+        item(key = "quick_profiles_row") {
+            QuickProfilesStrip(
+                profiles = state.profiles,
+                activeProfileId = state.activeProfileId,
+                onApplyProfile = onApplyProfile,
+                onSaveClick = { showSaveProfileDialog = true },
+                onDeleteProfile = onDeleteProfile
+            )
+        }
+
         item(key = "apps_header") {
+            val activeBt = state.activeBluetoothDeviceName
+            val subtitleText = when {
+                !state.settings.perOutputCategoryEnabled ->
+                    "Saving unified level across all outputs"
+                state.currentCategory == OutputCategory.BLUETOOTH && !activeBt.isNullOrBlank() ->
+                    "Saving separate levels for $activeBt"
+                else ->
+                    "Saving separate levels for ${state.currentCategory.label}"
+            }
             Row(
                 verticalAlignment = Alignment.CenterVertically,
                 modifier = Modifier.fillMaxWidth()
@@ -143,11 +175,7 @@ fun MixerScreen(
                         color = MaterialTheme.colorScheme.onSurface
                     )
                     Text(
-                        text = if (state.settings.perOutputCategoryEnabled) {
-                            "Saving separate levels for ${state.currentCategory.label}"
-                        } else {
-                            "Saving unified level across all outputs"
-                        },
+                        text = subtitleText,
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
@@ -219,6 +247,174 @@ fun MixerScreen(
             onDismiss = { routingTargetItem = null }
         )
     }
+
+    if (showSaveProfileDialog) {
+        SaveProfileDialog(
+            onSave = { name ->
+                onSaveProfile(name)
+                showSaveProfileDialog = false
+            },
+            onDismiss = { showSaveProfileDialog = false }
+        )
+    }
+}
+
+@Composable
+private fun QuickProfilesStrip(
+    profiles: List<SoundProfile>,
+    activeProfileId: String?,
+    onApplyProfile: (SoundProfile) -> Unit,
+    onSaveClick: () -> Unit,
+    onDeleteProfile: (String) -> Unit
+) {
+    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Text(
+                text = "Quick Profiles",
+                style = MaterialTheme.typography.titleMedium,
+                color = MaterialTheme.colorScheme.onSurface,
+                modifier = Modifier.weight(1f)
+            )
+            Text(
+                text = "${profiles.size} presets",
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+        }
+        LazyRow(
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            items(profiles, key = { it.id }) { profile ->
+                val selected = profile.id == activeProfileId
+                if (!profile.isBuiltIn) {
+                    Surface(
+                        shape = RoundedCornerShape(14.dp),
+                        color = if (selected) {
+                            MaterialTheme.colorScheme.primaryContainer
+                        } else {
+                            MaterialTheme.colorScheme.surfaceContainerHigh
+                        }
+                    ) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            FilterChip(
+                                selected = selected,
+                                onClick = { onApplyProfile(profile) },
+                                label = {
+                                    Text(
+                                        text = "${profile.name} · ${profile.masterVolumePercent}%",
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                },
+                                border = null,
+                                colors = FilterChipDefaults.filterChipColors(
+                                    containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
+                                    selectedContainerColor = MaterialTheme.colorScheme.primaryContainer
+                                ),
+                                modifier = Modifier.testTag("profile_chip_${profile.id}")
+                            )
+                            IconButton(
+                                onClick = { onDeleteProfile(profile.id) },
+                                modifier = Modifier.testTag("delete_profile_${profile.id}")
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Close,
+                                    contentDescription = "Delete profile ${profile.name}",
+                                    tint = if (selected) {
+                                        MaterialTheme.colorScheme.onPrimaryContainer
+                                    } else {
+                                        MaterialTheme.colorScheme.onSurfaceVariant
+                                    },
+                                    modifier = Modifier.size(16.dp)
+                                )
+                            }
+                        }
+                    }
+                } else {
+                    FilterChip(
+                        selected = selected,
+                        onClick = { onApplyProfile(profile) },
+                        label = {
+                            Text(
+                                text = "${profile.name} · ${profile.masterVolumePercent}%",
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        },
+                        colors = FilterChipDefaults.filterChipColors(
+                            containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
+                            selectedContainerColor = MaterialTheme.colorScheme.primaryContainer
+                        ),
+                        modifier = Modifier.testTag("profile_chip_${profile.id}")
+                    )
+                }
+            }
+
+            item(key = "save_profile_action") {
+                AssistChip(
+                    onClick = onSaveClick,
+                    label = { Text("Save Mix") },
+                    leadingIcon = {
+                        Icon(
+                            imageVector = Icons.Rounded.BookmarkAdd,
+                            contentDescription = "Save current mix as profile",
+                            modifier = Modifier.size(18.dp)
+                        )
+                    },
+                    modifier = Modifier.testTag("save_mix_profile_button")
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun SaveProfileDialog(
+    onSave: (String) -> Unit,
+    onDismiss: () -> Unit
+) {
+    var name by remember { mutableStateOf("") }
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("Save Sound Profile") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text(
+                    text = "Saves your current master volume and all visible per-app levels as a one-tap preset.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                OutlinedTextField(
+                    value = name,
+                    onValueChange = { name = it },
+                    label = { Text("Profile name") },
+                    placeholder = { Text("e.g., Study, Podcast, Evening") },
+                    singleLine = true,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("profile_name_input")
+                )
+            }
+        },
+        confirmButton = {
+            Button(
+                onClick = { onSave(name) },
+                enabled = name.isNotBlank(),
+                modifier = Modifier.testTag("confirm_save_profile_button")
+            ) {
+                Text("Save")
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) {
+                Text("Cancel")
+            }
+        }
+    )
 }
 
 @Composable

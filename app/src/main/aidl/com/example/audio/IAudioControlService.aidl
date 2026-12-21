@@ -13,10 +13,15 @@ interface IAudioControlService {
     List<OutputAudioDevice> getAvailableOutputDevices();
     boolean setAppOutputDevice(String packageName, int deviceId, int deviceType, String deviceAddress, String deviceName);
     boolean clearAppOutputDevice(String packageName);
+    boolean setDefaultCallBluetoothDevice(int deviceId, int deviceType, String deviceAddress, String deviceName);
+    boolean clearDefaultCallBluetoothDevice();
     int getCurrentOutputCategory();
     int getMasterMediaVolume();
     int getMasterMediaMaxVolume();
     void setMasterMediaVolume(int index);
+    int getCallVolume();
+    int getCallMaxVolume();
+    void setCallVolume(int index);
     void registerListener(IAudioPlaybackEventListener listener);
     void unregisterListener(IAudioPlaybackEventListener listener);
     void destroy();

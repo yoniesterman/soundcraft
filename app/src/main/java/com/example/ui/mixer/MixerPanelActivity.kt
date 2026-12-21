@@ -96,6 +96,10 @@ class MixerPanelActivity : ComponentActivity() {
                         lastInteractionTick.longValue = System.currentTimeMillis()
                         viewModel.setMasterVolume(idx)
                     },
+                    onSetCallVolume = { idx ->
+                        lastInteractionTick.longValue = System.currentTimeMillis()
+                        viewModel.setCallVolume(idx)
+                    },
                     onSetAppOutputDevice = { pkg, dev ->
                         lastInteractionTick.longValue = System.currentTimeMillis()
                         viewModel.setAppOutputDevice(pkg, dev)
@@ -108,7 +112,7 @@ class MixerPanelActivity : ComponentActivity() {
 
     override fun onKeyDown(keyCode: Int, event: KeyEvent?): Boolean {
         val manager = ShizukuAudioManager.getInstance(applicationContext)
-        if (!manager.isConnected()) {
+        if (!manager.isConnected() || manager.isCallOrRingActive()) {
             return super.onKeyDown(keyCode, event)
         }
         return when (keyCode) {
@@ -139,6 +143,7 @@ private fun FloatingMixerPanelOverlay(
     onInteraction: () -> Unit,
     onSetAppVolume: (String, Float) -> Unit,
     onSetMasterVolume: (Int) -> Unit,
+    onSetCallVolume: (Int) -> Unit,
     onSetAppOutputDevice: (String, OutputAudioDevice?) -> Unit,
     onDismiss: () -> Unit
 ) {
@@ -186,9 +191,13 @@ private fun FloatingMixerPanelOverlay(
             outputDevices = state.outputDevices,
             masterVolume = state.masterVolume,
             masterMax = state.masterMaxVolume,
+            isInCall = state.isInCall,
+            callVolume = state.callVolume,
+            callMax = state.callMaxVolume,
             onInteraction = onInteraction,
             onAppVolumeChange = onSetAppVolume,
             onMasterVolumeChange = onSetMasterVolume,
+            onCallVolumeChange = onSetCallVolume,
             onSetAppOutputDevice = onSetAppOutputDevice,
             onOpenFullRouting = { model ->
                 onInteraction()

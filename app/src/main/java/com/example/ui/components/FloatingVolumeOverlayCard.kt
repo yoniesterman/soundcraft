@@ -45,6 +45,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.VolumeOff
 import androidx.compose.material.icons.automirrored.rounded.VolumeUp
 import androidx.compose.material.icons.rounded.Bluetooth
+import androidx.compose.material.icons.rounded.Call
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.ExpandMore
 import androidx.compose.material.icons.rounded.SpeakerGroup
@@ -104,9 +105,13 @@ fun FloatingVolumeOverlayCard(
     outputDevices: List<OutputAudioDevice>,
     masterVolume: Int,
     masterMax: Int,
+    isInCall: Boolean = false,
+    callVolume: Int = 5,
+    callMax: Int = 7,
     onInteraction: () -> Unit,
     onAppVolumeChange: (String, Float) -> Unit,
     onMasterVolumeChange: (Int) -> Unit,
+    onCallVolumeChange: (Int) -> Unit = {},
     onSetAppOutputDevice: (String, OutputAudioDevice?) -> Unit,
     onOpenFullRouting: ((OverlayAppRowModel) -> Unit)? = null,
     onDismiss: () -> Unit,
@@ -245,6 +250,32 @@ fun FloatingVolumeOverlayCard(
                 HorizontalDivider(
                     color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.55f)
                 )
+
+                AnimatedVisibility(
+                    visible = isInCall,
+                    enter = expandVertically(
+                        animationSpec = spring(
+                            dampingRatio = 0.82f,
+                            stiffness = Spring.StiffnessMediumLow
+                        )
+                    ) + fadeIn(animationSpec = tween(durationMillis = 180)),
+                    exit = shrinkVertically(animationSpec = tween(durationMillis = 160)) +
+                        fadeOut(animationSpec = tween(durationMillis = 120))
+                ) {
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        CallVolumeSection(
+                            callVolume = callVolume,
+                            callMax = callMax,
+                            onSetCallVolume = { next ->
+                                onInteraction()
+                                onCallVolumeChange(next)
+                            }
+                        )
+                        HorizontalDivider(
+                            color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.35f)
+                        )
+                    }
+                }
 
                 MasterVolumeFooter(
                     masterVolume = masterVolume,
@@ -785,6 +816,70 @@ private fun BackgroundOverlayAppRow(
                 modifier = Modifier
                     .fillMaxWidth()
                     .height(26.dp)
+            )
+        }
+    }
+}
+
+@Composable
+private fun CallVolumeSection(
+    callVolume: Int,
+    callMax: Int,
+    onSetCallVolume: (Int) -> Unit
+) {
+    val safeMax = callMax.coerceAtLeast(1)
+    val targetFraction = (callVolume.toFloat() / safeMax.toFloat()).coerceIn(0f, 1f)
+    val animatedFraction by animateFloatAsState(
+        targetValue = targetFraction,
+        animationSpec = spring(
+            dampingRatio = 0.90f,
+            stiffness = Spring.StiffnessHigh
+        ),
+        label = "call_slider_anim"
+    )
+    val pct = (targetFraction * 100f).roundToInt()
+
+    Surface(
+        shape = RoundedCornerShape(16.dp),
+        color = MaterialTheme.colorScheme.tertiaryContainer.copy(alpha = 0.42f),
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.tertiary.copy(alpha = 0.45f)),
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        Column(
+            modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+            verticalArrangement = Arrangement.spacedBy(2.dp)
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.Call,
+                    contentDescription = "Call volume",
+                    tint = MaterialTheme.colorScheme.tertiary,
+                    modifier = Modifier.size(16.dp)
+                )
+                Spacer(modifier = Modifier.width(6.dp))
+                Text(
+                    text = "Call Volume",
+                    style = MaterialTheme.typography.labelLarge,
+                    color = MaterialTheme.colorScheme.onSurface,
+                    modifier = Modifier.weight(1f)
+                )
+                Text(
+                    text = "$pct%",
+                    style = MaterialTheme.typography.labelMedium.copy(fontFeatureSettings = "tnum"),
+                    fontWeight = FontWeight.Bold,
+                    color = MaterialTheme.colorScheme.tertiary
+                )
+            }
+            StudioSlider(
+                value = animatedFraction,
+                onValueChange = { next -> onSetCallVolume((next * safeMax).roundToInt()) },
+                accentColor = MaterialTheme.colorScheme.tertiary,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("overlay_call_slider")
             )
         }
     }

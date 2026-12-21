@@ -132,8 +132,9 @@ class VolumeOverlayService : AccessibilityService(), LifecycleOwner, SavedStateR
         val canDraw = Settings.canDrawOverlays(this)
         val shizukuReady = shizukuAudioManager.isConnected()
 
-        // Never suppress standard Pixel volume controls when override is off, overlay missing, or Shizuku offline
-        if (!settings.inAppVolumeIntercept || !canDraw || !shizukuReady) {
+        // Never suppress standard Pixel volume controls when override is off, overlay missing, Shizuku offline,
+        // or during an active call/VoIP/ringtone/call screening so speakerphone call volume works natively
+        if (!settings.inAppVolumeIntercept || !canDraw || !shizukuReady || shizukuAudioManager.isCallOrRingActive()) {
             return false
         }
 
@@ -221,9 +222,13 @@ class VolumeOverlayService : AccessibilityService(), LifecycleOwner, SavedStateR
                 val savedMap by latestSavedApps.collectAsState()
                 val activeApps by shizukuAudioManager.activeApps.collectAsState()
                 val outputDevices by shizukuAudioManager.outputDevices.collectAsState()
+                val activeBtName by shizukuAudioManager.activeBluetoothDeviceName.collectAsState()
                 val foregroundPkg by shizukuAudioManager.foregroundPackage.collectAsState()
                 val masterVol by shizukuAudioManager.masterVolume.collectAsState()
                 val masterMax by shizukuAudioManager.masterMaxVolume.collectAsState()
+                val callVol by shizukuAudioManager.callVolume.collectAsState()
+                val callMax by shizukuAudioManager.callMaxVolume.collectAsState()
+                val isInCall by shizukuAudioManager.isInCall.collectAsState()
                 val category by shizukuAudioManager.currentOutputCategory.collectAsState()
                 val shizukuStatus by shizukuAudioManager.status.collectAsState()
                 val isVisible by overlayVisible.collectAsState()
@@ -233,11 +238,11 @@ class VolumeOverlayService : AccessibilityService(), LifecycleOwner, SavedStateR
                 }
 
                 val perCategory = settings.perOutputCategoryEnabled
-                val mergedModels = remember(activeApps, savedMap, category, perCategory, foregroundPkg) {
+                val mergedModels = remember(activeApps, savedMap, category, perCategory, activeBtName, foregroundPkg) {
                     val map = LinkedHashMap<String, OverlayAppRowModel>()
                     for (active in activeApps) {
                         val saved = savedMap[active.packageName]
-                        val vol = saved?.volumeFor(category, perCategory) ?: active.volumeMultiplier
+                        val vol = saved?.volumeFor(category, perCategory, activeBtName) ?: active.volumeMultiplier
                         map[active.packageName] = OverlayAppRowModel(
                             packageName = active.packageName,
                             appName = AppCatalogCache.getAppLabel(this@VolumeOverlayService, active.packageName),
@@ -253,7 +258,7 @@ class VolumeOverlayService : AccessibilityService(), LifecycleOwner, SavedStateR
                             map[pkg] = OverlayAppRowModel(
                                 packageName = pkg,
                                 appName = AppCatalogCache.getAppLabel(this@VolumeOverlayService, pkg),
-                                volume = saved.volumeFor(category, perCategory),
+                                volume = saved.volumeFor(category, perCategory, activeBtName),
                                 isPlaying = false,
                                 isPinned = true,
                                 routedDeviceId = saved.outputRoute?.deviceId ?: -1,
@@ -301,6 +306,9 @@ class VolumeOverlayService : AccessibilityService(), LifecycleOwner, SavedStateR
                         outputDevices = outputDevices,
                         masterVolume = masterVol,
                         masterMax = masterMax,
+                        isInCall = isInCall,
+                        callVolume = callVol,
+                        callMax = callMax,
                         onInteraction = { resetDismissTimer() },
                         onAppVolumeChange = { pkg, vol ->
                             resetDismissTimer()
@@ -309,6 +317,10 @@ class VolumeOverlayService : AccessibilityService(), LifecycleOwner, SavedStateR
                         onMasterVolumeChange = { idx ->
                             resetDismissTimer()
                             shizukuAudioManager.setMasterVolume(idx)
+                        },
+                        onCallVolumeChange = { idx ->
+                            resetDismissTimer()
+                            shizukuAudioManager.setCallVolume(idx)
                         },
                         onSetAppOutputDevice = { pkg, dev ->
                             resetDismissTimer()

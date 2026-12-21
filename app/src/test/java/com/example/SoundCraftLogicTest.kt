@@ -124,4 +124,125 @@ class SoundCraftLogicTest {
         assertFalse(AudioControlService.isSilenceLevel(0.5f))
         assertFalse(AudioControlService.isSilenceLevel(1.0f))
     }
+
+    @Test
+    fun `saved app config remembers per-device bluetooth volumes by normalized name`() {
+        val config = SavedAppConfig(
+            packageName = "com.spotify.music",
+            defaultVolume = 0.8f,
+            speakerVolume = 0.4f,
+            bluetoothVolume = 0.65f,
+            wiredVolume = 0.5f,
+            bluetoothDeviceVolumes = mapOf(
+                SavedAppConfig.normalizeBluetoothDeviceKey("Pixel Buds Pro 2") to 0.3f,
+                SavedAppConfig.normalizeBluetoothDeviceKey("WH-1000XM5") to 0.9f
+            )
+        )
+
+        assertEquals(
+            0.3f,
+            config.volumeFor(OutputCategory.BLUETOOTH, perCategoryEnabled = true, bluetoothDeviceName = "  pixel buds pro 2 "),
+            0.001f
+        )
+        assertEquals(
+            0.9f,
+            config.volumeFor(OutputCategory.BLUETOOTH, perCategoryEnabled = true, bluetoothDeviceName = "WH-1000XM5"),
+            0.001f
+        )
+        // Unknown Bluetooth device falls back to generic Bluetooth category volume
+        assertEquals(
+            0.65f,
+            config.volumeFor(OutputCategory.BLUETOOTH, perCategoryEnabled = true, bluetoothDeviceName = "JBL Flip 6"),
+            0.001f
+        )
+        // Speaker ignores Bluetooth device map
+        assertEquals(
+            0.4f,
+            config.volumeFor(OutputCategory.SPEAKER, perCategoryEnabled = true, bluetoothDeviceName = "Pixel Buds Pro 2"),
+            0.001f
+        )
+        // Unified mode ignores per-device and per-category maps
+        assertEquals(
+            0.8f,
+            config.volumeFor(OutputCategory.BLUETOOTH, perCategoryEnabled = false, bluetoothDeviceName = "Pixel Buds Pro 2"),
+            0.001f
+        )
+    }
+
+    @Test
+    fun `repository persists profiles and round-trips full json backup`() = runTest {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val repo = SoundPreferencesRepository.getInstance(context)
+
+        val customProfile = com.example.data.SoundProfile(
+            id = "custom_study",
+            name = "Study",
+            masterVolumePercent = 35,
+            appVolumes = mapOf("com.spotify.music" to 0.5f, "com.duolingo" to 0.0f),
+            isBuiltIn = false
+        )
+        repo.upsertProfile(customProfile)
+        repo.setAppVolume(
+            packageName = "com.spotify.music",
+            volume = 0.28f,
+            category = OutputCategory.BLUETOOTH,
+            perCategoryEnabled = true,
+            bluetoothDeviceName = "Pixel Buds Pro 2"
+        )
+        val callRoute = SavedOutputRoute(
+            deviceId = 12,
+            deviceType = 8,
+            deviceAddress = "11:22:33:44:55:66",
+            deviceName = "Pixel Buds Pro 2"
+        )
+        repo.updateSettings { it.copy(defaultCallBluetoothDevice = callRoute) }
+
+        val exported = repo.exportAllAsJson()
+        assertTrue(exported.contains("custom_study"))
+        assertTrue(exported.contains("pixel buds pro 2"))
+
+        // Mutate state, then verify import restores it cleanly
+        repo.deleteProfile("custom_study")
+        repo.removeSavedApp("com.spotify.music")
+        repo.updateSettings { it.copy(defaultCallBluetoothDevice = null) }
+
+        assertFalse(repo.getProfilesOnce().any { it.id == "custom_study" })
+
+        val result = repo.importAllFromJson(exported)
+        assertTrue(result.success)
+        assertTrue(result.profilesCount >= 1)
+        assertTrue(result.savedAppsCount >= 1)
+
+        val restoredProfiles = repo.getProfilesOnce()
+        val restoredStudy = restoredProfiles.firstOrNull { it.id == "custom_study" }
+        assertNotNull(restoredStudy)
+        assertEquals(35, restoredStudy!!.masterVolumePercent)
+        assertEquals(0.0f, restoredStudy.appVolumes["com.duolingo"] ?: 1f, 0.001f)
+
+        val restoredApp = repo.getSavedAppOnce("com.spotify.music")
+        assertNotNull(restoredApp)
+        assertEquals(
+            0.28f,
+            restoredApp!!.volumeFor(OutputCategory.BLUETOOTH, perCategoryEnabled = true, bluetoothDeviceName = "Pixel Buds Pro 2"),
+            0.001f
+        )
+
+        val restoredSettings = repo.getSettingsOnce()
+        assertEquals("Pixel Buds Pro 2", restoredSettings.defaultCallBluetoothDevice?.deviceName)
+        assertEquals("11:22:33:44:55:66", restoredSettings.defaultCallBluetoothDevice?.deviceAddress)
+    }
+
+    @Test
+    fun `invalid backup json fails gracefully`() = runTest {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val repo = SoundPreferencesRepository.getInstance(context)
+
+        val badJson = repo.importAllFromJson("{ not valid json")
+        assertFalse(badJson.success)
+        assertNotNull(badJson.errorMessage)
+
+        val wrongSchema = repo.importAllFromJson("""{"foo": "bar"}""")
+        assertFalse(wrongSchema.success)
+        assertNotNull(wrongSchema.errorMessage)
+    }
 }

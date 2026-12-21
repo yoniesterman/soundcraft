@@ -126,7 +126,7 @@ class MainActivity : ComponentActivity() {
     override fun onKeyDown(keyCode: Int, event: KeyEvent?): Boolean {
         val currentSettings = viewModel.uiState.value.settings
         val manager = ShizukuAudioManager.getInstance(applicationContext)
-        if (!currentSettings.inAppVolumeIntercept || !manager.isConnected()) {
+        if (!currentSettings.inAppVolumeIntercept || !manager.isConnected() || manager.isCallOrRingActive()) {
             return super.onKeyDown(keyCode, event)
         }
         return when (keyCode) {
@@ -285,14 +285,18 @@ private fun SoundCraftAppShell(
                                 onRemoveApp = viewModel::removeSavedApp,
                                 onAddApp = { pkg -> viewModel.addAppToMixer(pkg) },
                                 onSetMultiSound = viewModel::setMultiSoundEnabled,
-                                onSetAppOutputDevice = viewModel::setAppOutputDevice
+                                onSetAppOutputDevice = viewModel::setAppOutputDevice,
+                                onApplyProfile = viewModel::applyProfile,
+                                onSaveProfile = viewModel::saveCurrentMixAsProfile,
+                                onDeleteProfile = viewModel::deleteProfile
                             )
                         }
                         composable(AppDestination.ROUTING.route) {
                             RoutingScreen(
                                 state = state,
                                 onAddApp = { pkg -> viewModel.addAppToMixer(pkg, 1.0f) },
-                                onSetAppOutputDevice = viewModel::setAppOutputDevice
+                                onSetAppOutputDevice = viewModel::setAppOutputDevice,
+                                onSetDefaultCallBluetoothDevice = viewModel::setDefaultCallBluetoothDevice
                             )
                         }
                         composable(AppDestination.SCHEDULES.route) {
@@ -318,6 +322,9 @@ private fun SoundCraftAppShell(
                                 onSetLocationAutoCheck = viewModel::setLocationAutoCheckEnabled,
                                 onSetDynamicColor = viewModel::setDynamicColorEnabled,
                                 onSetCrashlyticsEnabled = viewModel::setCrashlyticsEnabled,
+                                onExportBackup = viewModel::exportBackupToUri,
+                                onImportBackup = viewModel::importBackupFromUri,
+                                onClearBackupMessage = viewModel::clearBackupMessage,
                                 onRefreshPermissions = viewModel::refreshAll
                             )
                         }

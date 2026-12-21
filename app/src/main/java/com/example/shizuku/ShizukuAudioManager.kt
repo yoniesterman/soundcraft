@@ -17,6 +17,7 @@ import com.example.audio.OutputAudioDevice
 import com.example.data.OutputCategory
 import com.example.data.SavedOutputRoute
 import com.example.data.SoundPreferencesRepository
+import com.example.data.SoundProfile
 import com.example.data.VolumeAutomationRule
 import com.example.diagnostics.CrashReporter
 import kotlinx.coroutines.CoroutineScope
@@ -48,6 +49,7 @@ class ShizukuAudioManager private constructor(private val context: Context) {
     private var remoteService: IAudioControlService? = null
     private var listenersRegistered = false
     private var outputCategoryObserverStarted = false
+    private var modeListenerRegistered = false
     private var isBound = false
 
     private val _status = MutableStateFlow(ShizukuStatus.STOPPED)
@@ -62,17 +64,51 @@ class ShizukuAudioManager private constructor(private val context: Context) {
     private val _currentOutputCategory = MutableStateFlow(OutputCategory.SPEAKER)
     val currentOutputCategory: StateFlow<OutputCategory> = _currentOutputCategory.asStateFlow()
 
+    private val _activeBluetoothDeviceName = MutableStateFlow<String?>(null)
+    val activeBluetoothDeviceName: StateFlow<String?> = _activeBluetoothDeviceName.asStateFlow()
+
     private val _masterVolume = MutableStateFlow(localAudioManager.getStreamVolume(AudioManager.STREAM_MUSIC))
     val masterVolume: StateFlow<Int> = _masterVolume.asStateFlow()
 
     private val _masterMaxVolume = MutableStateFlow(localAudioManager.getStreamMaxVolume(AudioManager.STREAM_MUSIC).coerceAtLeast(1))
     val masterMaxVolume: StateFlow<Int> = _masterMaxVolume.asStateFlow()
 
+    private val _callVolume = MutableStateFlow(localAudioManager.getStreamVolume(AudioManager.STREAM_VOICE_CALL))
+    val callVolume: StateFlow<Int> = _callVolume.asStateFlow()
+
+    private val _callMaxVolume = MutableStateFlow(localAudioManager.getStreamMaxVolume(AudioManager.STREAM_VOICE_CALL).coerceAtLeast(1))
+    val callMaxVolume: StateFlow<Int> = _callMaxVolume.asStateFlow()
+
+    private val _isInCall = MutableStateFlow(isCallMode(localAudioManager.mode))
+    val isInCall: StateFlow<Boolean> = _isInCall.asStateFlow()
+
     private val _lastSpotlightPackage = MutableStateFlow<String?>(null)
     val lastSpotlightPackage: StateFlow<String?> = _lastSpotlightPackage.asStateFlow()
 
     private val _foregroundPackage = MutableStateFlow<String?>(null)
     val foregroundPackage: StateFlow<String?> = _foregroundPackage.asStateFlow()
+
+    private val modeChangedListener = AudioManager.OnModeChangedListener { mode ->
+        val inCall = isCallMode(mode)
+        _isInCall.value = inCall
+        refreshCallVolumeLocal()
+        if (inCall) {
+            scope.launch {
+                val settings = repository.getSettingsOnce()
+                settings.defaultCallBluetoothDevice?.let { route ->
+                    try {
+                        remoteService?.setDefaultCallBluetoothDevice(
+                            route.deviceId,
+                            route.deviceType,
+                            route.deviceAddress,
+                            route.deviceName
+                        )
+                    } catch (_: Throwable) {
+                    }
+                }
+            }
+        }
+    }
 
     fun setForegroundPackage(packageName: String) {
         if (packageName.isNotBlank()) {
@@ -110,8 +146,9 @@ class ShizukuAudioManager private constructor(private val context: Context) {
             scope.launch {
                 val settings = repository.getSettingsOnce()
                 val saved = repository.getSavedAppOnce(packageName) ?: return@launch
+                val btName = _activeBluetoothDeviceName.value
                 val targetVol = AudioControlService.normalizeVolume(
-                    saved.volumeFor(category, settings.perOutputCategoryEnabled)
+                    saved.volumeFor(category, settings.perOutputCategoryEnabled, btName)
                 )
                 try {
                     remoteService?.setAppVolume(packageName, targetVol)
@@ -187,10 +224,27 @@ class ShizukuAudioManager private constructor(private val context: Context) {
                 Log.w(TAG, "Unable to attach Shizuku listeners", t)
             }
         }
+        if (!modeListenerRegistered) {
+            modeListenerRegistered = true
+            try {
+                localAudioManager.addOnModeChangedListener(appContext.mainExecutor, modeChangedListener)
+            } catch (t: Throwable) {
+                Log.w(TAG, "Unable to attach OnModeChangedListener", t)
+            }
+        }
         if (!outputCategoryObserverStarted) {
             outputCategoryObserverStarted = true
             scope.launch {
                 _currentOutputCategory
+                    .drop(1)
+                    .collect {
+                        if (remoteService != null) {
+                            syncSavedConfigsToService()
+                        }
+                    }
+            }
+            scope.launch {
+                _activeBluetoothDeviceName
                     .drop(1)
                     .collect {
                         if (remoteService != null) {
@@ -291,16 +345,38 @@ class ShizukuAudioManager private constructor(private val context: Context) {
     private suspend fun syncSavedConfigsToService() {
         val svc = remoteService ?: return
         val settings = repository.getSettingsOnce()
+        val devices = try {
+            svc.availableOutputDevices ?: queryLocalOutputDevices()
+        } catch (_: Throwable) {
+            queryLocalOutputDevices()
+        }
+        _outputDevices.value = devices
         val category = try {
             OutputCategory.fromCode(svc.currentOutputCategory)
         } catch (_: Throwable) {
             detectLocalOutputCategory()
         }
         _currentOutputCategory.value = category
+        val btName = detectActiveBluetoothDeviceName(devices)
+        _activeBluetoothDeviceName.value = btName
+
+        val defaultCallBt = settings.defaultCallBluetoothDevice
+        if (defaultCallBt != null) {
+            try {
+                svc.setDefaultCallBluetoothDevice(
+                    defaultCallBt.deviceId,
+                    defaultCallBt.deviceType,
+                    defaultCallBt.deviceAddress,
+                    defaultCallBt.deviceName
+                )
+            } catch (_: Throwable) {
+            }
+        }
+
         val savedApps = repository.savedAppsFlow.first()
         for ((pkg, cfg) in savedApps) {
             val targetVol = AudioControlService.normalizeVolume(
-                cfg.volumeFor(category, settings.perOutputCategoryEnabled)
+                cfg.volumeFor(category, settings.perOutputCategoryEnabled, btName)
             )
             try {
                 svc.setAppVolume(pkg, targetVol)
@@ -329,10 +405,15 @@ class ShizukuAudioManager private constructor(private val context: Context) {
             active.firstOrNull { it.playerState == 2 }?.let {
                 _lastSpotlightPackage.value = it.packageName
             }
-            _outputDevices.value = svc.availableOutputDevices ?: queryLocalOutputDevices()
+            val devices = svc.availableOutputDevices ?: queryLocalOutputDevices()
+            _outputDevices.value = devices
             _currentOutputCategory.value = OutputCategory.fromCode(svc.currentOutputCategory)
+            _activeBluetoothDeviceName.value = detectActiveBluetoothDeviceName(devices)
             _masterMaxVolume.value = svc.masterMediaMaxVolume.coerceAtLeast(1)
             _masterVolume.value = svc.masterMediaVolume
+            _callMaxVolume.value = svc.callMaxVolume.coerceAtLeast(1)
+            _callVolume.value = svc.callVolume
+            _isInCall.value = isCallMode(localAudioManager.mode)
         } catch (t: Throwable) {
             CrashReporter.recordNonFatal(appContext, t, TAG)
         }
@@ -341,10 +422,19 @@ class ShizukuAudioManager private constructor(private val context: Context) {
     private fun refreshLocalAndDevices() {
         _masterMaxVolume.value = localAudioManager.getStreamMaxVolume(AudioManager.STREAM_MUSIC).coerceAtLeast(1)
         _masterVolume.value = localAudioManager.getStreamVolume(AudioManager.STREAM_MUSIC)
+        refreshCallVolumeLocal()
+        _isInCall.value = isCallMode(localAudioManager.mode)
         if (remoteService == null) {
-            _outputDevices.value = queryLocalOutputDevices()
+            val devices = queryLocalOutputDevices()
+            _outputDevices.value = devices
             _currentOutputCategory.value = detectLocalOutputCategory()
+            _activeBluetoothDeviceName.value = detectActiveBluetoothDeviceName(devices)
         }
+    }
+
+    private fun refreshCallVolumeLocal() {
+        _callMaxVolume.value = localAudioManager.getStreamMaxVolume(AudioManager.STREAM_VOICE_CALL).coerceAtLeast(1)
+        _callVolume.value = localAudioManager.getStreamVolume(AudioManager.STREAM_VOICE_CALL)
     }
 
     fun setAppVolume(packageName: String, volume: Float) {
@@ -356,7 +446,8 @@ class ShizukuAudioManager private constructor(private val context: Context) {
             }
             val settings = repository.getSettingsOnce()
             val category = _currentOutputCategory.value
-            repository.setAppVolume(packageName, normalized, category, settings.perOutputCategoryEnabled)
+            val btName = _activeBluetoothDeviceName.value
+            repository.setAppVolume(packageName, normalized, category, settings.perOutputCategoryEnabled, btName)
             refreshFromRemote()
         }
     }
@@ -448,9 +539,111 @@ class ShizukuAudioManager private constructor(private val context: Context) {
         setMasterVolume(current + delta)
     }
 
+    fun setCallVolume(index: Int) {
+        val max = _callMaxVolume.value.coerceAtLeast(1)
+        val clamped = index.coerceIn(0, max)
+        _callVolume.value = clamped
+        scope.launch {
+            try {
+                val svc = remoteService
+                if (svc != null) {
+                    svc.setCallVolume(clamped)
+                } else {
+                    localAudioManager.setStreamVolume(AudioManager.STREAM_VOICE_CALL, clamped, 0)
+                }
+            } catch (_: Throwable) {
+                localAudioManager.setStreamVolume(AudioManager.STREAM_VOICE_CALL, clamped, 0)
+            }
+        }
+    }
+
+    fun setDefaultCallBluetoothDevice(device: OutputAudioDevice?) {
+        scope.launch {
+            if (device == null) {
+                repository.updateSettings { it.copy(defaultCallBluetoothDevice = null) }
+                try {
+                    remoteService?.clearDefaultCallBluetoothDevice()
+                } catch (_: Throwable) {
+                    try {
+                        localAudioManager.clearCommunicationDevice()
+                    } catch (_: Throwable) {
+                    }
+                }
+            } else {
+                val savedRoute = SavedOutputRoute(
+                    deviceId = device.id,
+                    deviceType = device.type,
+                    deviceAddress = device.address,
+                    deviceName = device.productName
+                )
+                repository.updateSettings { it.copy(defaultCallBluetoothDevice = savedRoute) }
+                try {
+                    remoteService?.setDefaultCallBluetoothDevice(
+                        device.id,
+                        device.type,
+                        device.address,
+                        device.productName
+                    )
+                } catch (_: Throwable) {
+                }
+            }
+            refreshFromRemote()
+        }
+    }
+
+    suspend fun applySoundProfile(profile: SoundProfile) {
+        val settings = repository.getSettingsOnce()
+        val category = _currentOutputCategory.value
+        val btName = _activeBluetoothDeviceName.value
+
+        val max = localAudioManager.getStreamMaxVolume(AudioManager.STREAM_MUSIC).coerceAtLeast(1)
+        val targetIdx = ((profile.masterVolumePercent.coerceIn(0, 100) / 100f) * max).toInt()
+        try {
+            remoteService?.setMasterMediaVolume(targetIdx)
+                ?: localAudioManager.setStreamVolume(AudioManager.STREAM_MUSIC, targetIdx, 0)
+        } catch (_: Throwable) {
+            localAudioManager.setStreamVolume(AudioManager.STREAM_MUSIC, targetIdx, 0)
+        }
+        _masterVolume.value = targetIdx
+
+        for ((pkg, vol) in profile.appVolumes) {
+            val normalized = AudioControlService.normalizeVolume(vol)
+            repository.setAppVolume(pkg, normalized, category, settings.perOutputCategoryEnabled, btName)
+            try {
+                remoteService?.setAppVolume(pkg, normalized)
+            } catch (_: Throwable) {
+            }
+        }
+        refreshFromRemote()
+    }
+
+    fun isCallOrRingActive(): Boolean {
+        return try {
+            when (localAudioManager.mode) {
+                AudioManager.MODE_IN_CALL,
+                AudioManager.MODE_IN_COMMUNICATION,
+                AudioManager.MODE_RINGTONE,
+                AudioManager.MODE_CALL_SCREENING -> true
+                else -> false
+            }
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
+    private fun isCallMode(mode: Int): Boolean =
+        mode == AudioManager.MODE_IN_CALL || mode == AudioManager.MODE_IN_COMMUNICATION
+
+    private fun detectActiveBluetoothDeviceName(devices: List<OutputAudioDevice>): String? {
+        return devices.firstOrNull {
+            it.category == OutputAudioDevice.CATEGORY_BLUETOOTH && it.productName.isNotBlank()
+        }?.productName
+    }
+
     suspend fun applyAutomationRule(rule: VolumeAutomationRule) {
         val settings = repository.getSettingsOnce()
         val category = _currentOutputCategory.value
+        val btName = _activeBluetoothDeviceName.value
 
         rule.masterVolumePercent?.let { pct ->
             val max = localAudioManager.getStreamMaxVolume(AudioManager.STREAM_MUSIC).coerceAtLeast(1)
@@ -466,7 +659,7 @@ class ShizukuAudioManager private constructor(private val context: Context) {
 
         for ((pkg, vol) in rule.appVolumes) {
             val normalized = AudioControlService.normalizeVolume(vol)
-            repository.setAppVolume(pkg, normalized, category, settings.perOutputCategoryEnabled)
+            repository.setAppVolume(pkg, normalized, category, settings.perOutputCategoryEnabled, btName)
             try {
                 remoteService?.setAppVolume(pkg, normalized)
             } catch (_: Throwable) {
